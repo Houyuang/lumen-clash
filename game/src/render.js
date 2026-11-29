@@ -8,12 +8,26 @@ import { FIGHTERS, STAGES, PALETTE } from './config.js';
 import { MOVES } from './framedata.js';
 import { buildFighter, applyPose } from './fighters.js';
 import { buildStage, buildAmbient, updateAmbient } from './stages.js';
-import { ParticleSystem } from './particles.js';
+import { ParticleSystem, TrailRibbon, StarFlashes } from './particles.js';
 import { PostChain } from './post.js';
 import { mulberry32 } from './random.js';
 
 export const W = 1280, H = 720;
 const px = (v) => v / 100; // sim px -> world units
+
+// Move lookup by display name (hit events carry the name) — used to spot
+// launchers for the tumble choreography.
+const MOVE_BY_NAME = {};
+for (const fid of Object.keys(MOVES)) for (const k of Object.keys(MOVES[fid])) MOVE_BY_NAME[MOVES[fid][k].name] = MOVES[fid][k];
+
+// KO fall: accelerate in, one floor bounce, settle (KOF knockdown grammar).
+function koFallCurve(t) {
+  if (t <= 0) return 0;
+  if (t < 0.15) { const u = t / 0.15; return u * u * 0.92; }
+  if (t < 0.34) { const u = (t - 0.15) / 0.19; return 0.92 + 0.08 * Math.sin(u * Math.PI * 0.5) - 0.05 * Math.sin(u * Math.PI); }
+  return 1;
+}
+function easeInOutS(t) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
 
 export class GameRenderer {
   constructor(canvas3d, hudCanvas) {
@@ -44,10 +58,39 @@ export class GameRenderer {
     this.ambient = null;
     this.mode = 'fight'; // fight | select
     this.selectCursors = [0, 1];
+    // v2 motion layer: impact stars, weapon trail ribbons, per-slot fx state.
+    this.stars = new StarFlashes(this.scene);
+    this.stars.rand = Math.random;
+    this.trails = [new TrailRibbon(this.scene), new TrailRibbon(this.scene)];
+    // v2.1 silhouette afterimages: cloned posed fighters (see spawnGhost),
+    // replacing the coarse box ghosts the motion review could not read.
+    this.ghosts = [];
+    this.fovT = 0;
+    this.frameNo = 0;
+    // ORIN Prism Bolt projectiles (the sim spawns them; v1 never drew them).
+    this.projMeshes = [];
+    {
+      const geo = new THREE.OctahedronGeometry(0.1);
+      const matP = new THREE.MeshStandardMaterial({ color: 0x2a1e40, emissive: new THREE.Color(FIGHTERS.orin.color), emissiveIntensity: 2.4, roughness: 0.2 });
+      for (let i = 0; i < 3; i++) { const m = new THREE.Mesh(geo, matP); m.visible = false; this.scene.add(m); this.projMeshes.push(m); }
+    }
     this.buildWorld('promenade');
   }
 
+  freshFx() {
+    return {
+      recoilAmp: null, fold: false, landT: -1, getup: -1,
+      thrownT: -1, throwFromX: 0, throwWhiff: false,
+      launched: false, launchT: 0, downT: -1,
+      koT: -1, koDust: false, walkDir: 1, lastX: null,
+    };
+  }
+
   buildWorld(stageId) {
+    // Reset per-slot motion fx (a new stage/match starts clean).
+    this.fx = [this.freshFx(), this.freshFx()];
+    this.prevState = ['', ''];
+    this.prevY = [0, 0];
     // Clear previous stage group.
     if (this.stageGroup) {
       this.scene.remove(this.stageGroup);
@@ -115,25 +158,77 @@ export class GameRenderer {
     const f0 = match.fighters[0], f1 = match.fighters[1];
     const figs = [this.fighters.find((f) => f.def.id === f0.id), this.fighters.find((f) => f.def.id === f1.id)];
     const sfs = [f0, f1];
+    this.frameNo += 1;
     for (let i = 0; i < 2; i++) {
       const fig = figs[i], sf = sfs[i];
+      const fx = this.fx[i];
+      const prevSt = this.prevState[i];
       fig.group.visible = true;
+      // Walk direction relative to facing (walk-cycle flavour).
+      if (fx.lastX === null) fx.lastX = sf.x;
+      const dxs = sf.x - fx.lastX;
+      if (Math.abs(dxs) > 0.01) fx.walkDir = (dxs * sf.facing) > 0 ? 1 : -1;
+      fx.lastX = sf.x;
+      // Timers + transitions.
+      if (fx.landT >= 0) fx.landT += dt;
+      if (fx.thrownT >= 0) fx.thrownT += dt;
+      if (sf.state === 'hitstun' && prevSt !== 'hitstun') fx.fold = (prevSt === 'crouch');
+      if (sf.state !== 'throw') fx.throwWhiff = false;
+      if (sf.state === 'ko' && prevSt !== 'ko') {
+        // Staged shots arrive mid-roundEnd: start the fall clock from the
+        // match's own phase time so the frozen frame reads settled. A fighter
+        // first rendered already down (prevSt unset) starts fully fallen.
+        fx.koT = prevSt === '' ? 0.4 : (match.phase === 'roundEnd' ? Math.min(0.4, match.phaseT / 60) : 0);
+        fx.koDust = fx.koT > 0.13;
+      }
+      if (sf.state === 'ko') fx.koT += dt;
+      if (fx.launched && sf.state === 'jump' && !sf.moveKey) fx.launchT += dt;
+      if (fx.launched && sf.y === 0 && this.prevY[i] > 0) { fx.launched = false; fx.downT = 0; }
+      if (fx.downT >= 0) {
+        fx.downT += dt;
+        fx.getup = Math.min(1, Math.max(0, (fx.downT - 0.14) / 0.3));
+        if (fx.downT > 0.5 || sf.state === 'attack') { fx.downT = -1; fx.getup = -1; }
+      }
       fig.group.position.set(px(sf.x), px(sf.y), 0);
       fig.group.rotation.y = sf.facing > 0 ? 0 : Math.PI;
+      fig.group.rotation.x = 0;
+      // Body-rotation choreography: KO fall > thrown arc > knockdown > launch tumble.
+      let rotZ = 0;
+      const KO_TARGET = Math.PI / 2 * 0.94;
       if (sf.state === 'ko') {
-        // Fallen sideways along the fight plane (head away from the winner),
-        // so the body reads horizontally at ~30% of frame width instead of
-        // foreshortening into a small smear (G3 3-ko fix).
-        fig.group.rotation.x = 0;
-        fig.group.rotation.z = Math.PI / 2 * 0.94;
-        fig.group.position.y = 0.12;
-        fig.group.rotation.y = sf.facing > 0 ? 0 : Math.PI;
-      } else {
-        fig.group.rotation.x = 0;
-        fig.group.rotation.z = 0;
+        // v2.1 (defect 1): the fall clock is floored by the sim's own round
+        // time (phaseT), so the fall reads identically at any render rate —
+        // under batched stepping the old render-clock koT could be rendered
+        // for the first time already past the curve's end (standing one
+        // frame, fully prone the next). In sim-locked contexts both clocks
+        // advance together; in the frozen shot path koT still settles the
+        // staged frame. matchEnd freezes phaseT at 0, so the render clock
+        // alone carries the final-round fall there.
+        if (match.phase === 'roundEnd') fx.koT = Math.max(fx.koT, Math.min(0.4, match.phaseT / 60));
+        rotZ = KO_TARGET * koFallCurve(fx.koT);
+        // Exactly ONE floor bounce: a single hop peaking just after floor
+        // contact (curve ~0.92 at t=0.15), settling to a small rest offset.
+        // (Was a permanent +0.1 lift — the body hovered, never bounced.)
+        const hop = fx.koT < 0.08 ? 0 : fx.koT < 0.32
+          ? 0.055 * Math.sin((fx.koT - 0.08) / 0.24 * Math.PI)
+          : 0.02;
+        fig.group.position.y += hop;
+        if (fx.koT > 0.13 && !fx.koDust) { fx.koDust = true; this.particles.dust(fig.group.position.x, 0.06, 0.2, 12); }
+      } else if (fx.thrownT >= 0) {
+        const p = Math.min(1, fx.thrownT / 0.24);
+        rotZ = -0.85 * Math.sin(Math.PI * p);
+        fig.group.position.y += Math.sin(Math.PI * p) * 0.5;
+        fig.group.position.x = fx.throwFromX + (px(sf.x) - fx.throwFromX) * easeInOutS(p);
+        if (p >= 1) { fx.thrownT = -1; fx.downT = 0; }
+      } else if (fx.downT >= 0) {
+        rotZ = KO_TARGET * (fx.downT < 0.14 ? 1 : Math.max(0, 1 - (fx.downT - 0.14) / 0.3));
+        if (fx.downT < 0.14) fig.group.position.y += Math.abs(Math.sin(fx.downT / 0.14 * Math.PI)) * 0.05;
+      } else if (fx.launched && sf.state === 'jump' && !sf.moveKey) {
+        rotZ = -2.1 * easeInOutS(Math.min(1, fx.launchT / 0.55)); // slow spin near the top
       }
+      fig.group.rotation.z = rotZ;
       const mv = sf.moveKey ? MOVES[sf.id][sf.moveKey] : null;
-      applyPose(fig, sf, mv, this.time);
+      applyPose(fig, sf, mv, this.time, fx);
       // Weapon arc during active frames (V1).
       if (sf.state === 'attack' && mv && sf.moveFrame >= mv.s && sf.moveFrame < mv.s + mv.a) {
         const tip = fig.joints.weaponTip;
@@ -142,6 +237,26 @@ export class GameRenderer {
         const ang = mv.kind === 'heavy' ? -0.6 + (sf.moveFrame - mv.s) * 0.35 : 0.4;
         this.particles.showArc(wp.x, wp.y, 0.3, sf.id === f0.id ? FIGHTERS[f0.id].color : FIGHTERS[f1.id].color, ang, 0.5);
       }
+      // Weapon trail ribbon: follows the REAL tip path through the swing.
+      // v2.1 (defect 2): the old strike-frame extrapolation sample (tip
+      // pushed 1.4x past its real position, living the ribbon's whole life)
+      // is REMOVED — it stretched the strip into a giant solid wedge. The
+      // 1-frame smear is the weapon model's own strike-frame stretch in
+      // fighters.js (scale 1.3 on moveFrame === move.s), nothing else.
+      if (sf.state === 'attack' && mv && sf.moveFrame >= mv.s - 2 && sf.moveFrame <= mv.s + mv.a + Math.ceil(mv.r * 0.4)) {
+        const wp = new THREE.Vector3(); fig.joints.weaponTip.getWorldPosition(wp);
+        const bp = new THREE.Vector3(); fig.joints.weapon.getWorldPosition(bp);
+        this.trails[i].push(wp, bp, FIGHTERS[sf.id].color);
+      }
+      // Super startup: silhouette afterimages as the attacker gathers.
+      if (sf.state === 'attack' && mv && mv.kind === 'super' && (sf.moveFrame === 2 || sf.moveFrame === 6 || sf.moveFrame === 10)) {
+        this.spawnGhost(fig, FIGHTERS[sf.id].color, 0.3);
+      }
+      // Ground dust: dash skids + BRASA's heavy steps.
+      if (sf.state === 'dash' && sf.stateT % 4 === 0) this.particles.dust(fig.group.position.x, 0.05, 0, 4);
+      if (sf.state === 'walk' && sf.id === 'brasa' && sf.stateT % 16 === 8) this.particles.dust(fig.group.position.x, 0.05, 0, 3);
+      this.prevState[i] = sf.state;
+      this.prevY[i] = sf.y;
     }
     // Camera: follow the midpoint, zoom slightly with separation; trauma shake.
     // KO framing (G3 3-ko fix): true midpoint (no 0.45 pull toward centre)
@@ -162,16 +277,88 @@ export class GameRenderer {
     const sh = trauma * trauma;
     const shX = Math.sin(this.time * 91.7) * sh * 0.14;
     const shY = Math.cos(this.time * 113.3) * sh * 0.1;
-    this.camera.position.set(midX + shX, 1.7 + shY, camZ);
+    // Super startup: slow push-in while the attacker gathers (focus rush).
+    if (sfs.some((sf) => sf.state === 'attack' && sf.moveKey === 'super')) camZ *= 0.94;
+    // Round end: gentle push-in as the loser falls.
+    if (match.phase === 'roundEnd') camZ = Math.max(4.35, camZ - Math.min(30, match.phaseT) * 0.012);
+    // Clip camera override (movement showcase: the full jump arc must stay
+    // in frame — the default framing crops the apex for ~13 frames).
+    let camY = 1.7;
+    if (opts.camZ) camZ = opts.camZ;
+    if (opts.camY) camY = opts.camY;
+    if (opts.lookY) lookY = opts.lookY;
+    this.camera.position.set(midX + shX, camY + shY, camZ);
     this.camera.lookAt(midX, lookY, 0);
+    // Super-hit FOV punch (decays over ~0.28 s).
+    if (this.fovT > 0) {
+      this.fovT += dt;
+      const k = this.fovT / 0.28;
+      if (k >= 1) { this.fovT = 0; this.camera.fov = 40; }
+      else this.camera.fov = 40 - 5 * Math.sin(Math.PI * k);
+      this.camera.updateProjectionMatrix();
+    }
     // Consume sim events.
     for (const ev of match.events || []) this.handleEvent(ev, match, figs);
+    // ORIN projectiles from the sim (invisible in v1): glowing spinning shards.
+    const projs = match.projectiles || [];
+    this.projMeshes.forEach((m, i) => {
+      const p = projs[i];
+      if (!p) { m.visible = false; return; }
+      m.visible = true;
+      m.position.set(px(p.x), px(p.y), 0.25);
+      m.rotation.y += dt * 9; m.rotation.x += dt * 5;
+      if (this.frameNo % 3 === 0) {
+        this.particles.spawn({ x: m.position.x, y: m.position.y, z: 0.25, vx: 0, vy: 0, vz: 0, life: 0.22, size0: 0.12, size1: 0.01, r: 0.85, g: 0.75, b: 1, drag: 0, grav: 0 });
+      }
+    });
+    this.stars.update(dt);
+    for (const t of this.trails) t.update(dt);
+    this.updateGhosts(dt);
     updateAmbient(this.ambient, dt, this.time);
     this.particles.update(dt);
     this.updateDmgNumbers(dt);
     // Render through the post chain.
     this.post.render(this.scene, this.camera, this.time, this.flash, this.flashColor);
     this.drawHUD(match, opts);
+  }
+
+  // v2.1 silhouette afterimage: clone the fighter's CURRENT posed hierarchy,
+  // swap every mesh to one fading flat material in the fighter's colour
+  // (blob shadow and point light hidden), and leave it standing where the
+  // pose was struck. Reads as the fighter's own shape — the old pooled box
+  // ghosts (two stacked boxes) read as nothing at clip speed.
+  spawnGhost(fig, colorHex, alpha = 0.3) {
+    const grp = fig.group.clone(true);
+    const mat = new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: alpha, depthWrite: false });
+    grp.traverse((o) => {
+      if (o.isPointLight) { o.visible = false; return; }
+      if (o.isMesh) {
+        o.castShadow = false; o.receiveShadow = false;
+        if (o.geometry && o.geometry.type === 'CircleGeometry') { o.visible = false; return; }
+        o.material = mat;
+      }
+    });
+    grp.position.copy(fig.group.position);
+    grp.rotation.copy(fig.group.rotation);
+    this.scene.add(grp);
+    this.ghosts.push({ group: grp, mat, life: 0.3, maxLife: 0.3, alpha });
+    if (this.ghosts.length > 8) {
+      const old = this.ghosts.shift();
+      this.scene.remove(old.group); old.mat.dispose();
+    }
+  }
+
+  updateGhosts(dt) {
+    for (let i = this.ghosts.length - 1; i >= 0; i--) {
+      const g = this.ghosts[i];
+      g.life -= dt;
+      if (g.life <= 0) {
+        this.scene.remove(g.group); g.mat.dispose();
+        this.ghosts.splice(i, 1);
+      } else {
+        g.mat.opacity = g.alpha * (g.life / g.maxLife);
+      }
+    }
   }
 
   handleEvent(ev, match, figs) {
@@ -186,6 +373,15 @@ export class GameRenderer {
         if (ev.kind === 'heavy' || ev.kind === 'special' || ev.kind === 'super') {
           this.particles.ring(p.x, p.y, p.z, col(ev.attacker), ev.kind === 'super' ? 2.2 : 1.4);
         }
+        // v2: impact star flash + per-kind recoil data for the pose layer.
+        this.stars.spawn(p.x, p.y, 0.35, ev.kind === 'light' ? '#FFFFFF' : col(ev.attacker),
+          ev.kind === 'super' ? 1.5 : ev.kind === 'heavy' ? 1.0 : ev.kind === 'special' ? 0.9 : 0.6);
+        const defFx = this.fx[ev.fighter];
+        if (defFx) {
+          defFx.recoilAmp = ev.kind === 'super' ? 1.15 : ev.kind === 'heavy' ? 0.9 : ev.kind === 'special' ? 0.85 : 0.6;
+          const mvHit = MOVE_BY_NAME[ev.move];
+          if (mvHit && mvHit.launch) { defFx.launched = true; defFx.launchT = 0; }
+        }
         this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.3, text: String(ev.damage), life: 0.7, color: ev.counter ? '#FFD76B' : '#FFFFFF' });
         if (ev.counter) this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.75, text: 'COUNTER', life: 0.7, color: '#FFD76B' });
         break;
@@ -193,6 +389,7 @@ export class GameRenderer {
       case 'block': {
         const p = at(ev.fighter, 0);
         this.particles.burst(p.x, p.y, p.z, col(ev.fighter), 10, 0.7);
+        this.stars.spawn(p.x, p.y, 0.35, col(ev.fighter), 0.55);
         this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.3, text: 'BLOCK', life: 0.6, color: '#BFE8FF' });
         break;
       }
@@ -201,6 +398,9 @@ export class GameRenderer {
         // frame read as a colour wash, not a super — G3 2-super fix).
         this.flash = 1;
         this.flashColor = 0xffffff;
+        // v2: FOV punch + an afterimage at the attacker on super connection.
+        this.fovT = 0.0001;
+        if (figs[ev.fighter]) this.spawnGhost(figs[ev.fighter], col(ev.fighter), 0.35);
         break;
       case 'ko':
         this.flash = 1;
@@ -215,6 +415,7 @@ export class GameRenderer {
           this.particles.burst(p.x, Math.max(0.35, p.y), p.z, col(wIdx), 24, 1.6);
           this.particles.ring(p.x, 0.5, p.z, col(wIdx), 2.2);
           this.particles.dust(p.x, 0.05, p.z, 16);
+          this.stars.spawn(p.x, Math.max(0.5, p.y), 0.35, col(wIdx), 1.7);
         }
         break;
       case 'fight':
@@ -222,24 +423,35 @@ export class GameRenderer {
         break;
       case 'dash': {
         const p = at(ev.fighter, 0);
-        this.particles.ghost(p.x, 0, 0, col(ev.fighter), 0.28);
+        if (figs[ev.fighter]) this.spawnGhost(figs[ev.fighter], col(ev.fighter), 0.28);
         this.particles.dust(p.x, 0.05, 0, 5);
         break;
       }
       case 'afterimage': {
-        const p = at(ev.fighter, 0);
-        this.particles.ghost(p.x, 0, 0, col(ev.fighter), ev.alpha);
+        if (figs[ev.fighter]) this.spawnGhost(figs[ev.fighter], col(ev.fighter), ev.alpha ?? 0.3);
         break;
       }
       case 'land': {
         const p = at(ev.fighter, 0);
         this.particles.dust(p.x, 0.05, 0, 8);
+        if (this.fx[ev.fighter]) this.fx[ev.fighter].landT = 0;
+        break;
+      }
+      case 'throwWhiff': {
+        if (this.fx[ev.fighter]) this.fx[ev.fighter].throwWhiff = true;
         break;
       }
       case 'throw': {
         const p = at(ev.fighter, 40);
         this.particles.burst(p.x, p.y, p.z, col(ev.fighter), 14, 1.2);
         this.particles.ring(p.x, p.y, p.z, col(ev.fighter), 1.6);
+        // v2: the thrown defender arcs through the air instead of popping
+        // 120px sideways in one frame (the sim teleports; the render eases).
+        const defFx = this.fx[1 - ev.fighter];
+        if (defFx && figs[1 - ev.fighter]) {
+          defFx.thrownT = 0;
+          defFx.throwFromX = figs[1 - ev.fighter].group.position.x;
+        }
         this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.3, text: String(ev.damage), life: 0.7, color: '#FFFFFF' });
         break;
       }

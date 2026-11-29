@@ -171,3 +171,172 @@ export class ParticleSystem {
     }
   }
 }
+
+// ---- v2: weapon trail ribbon ----
+// A quad strip through the weapon's REAL tip/base history: the smear follows
+// the swing arc instead of flashing a canned arc sector. Tip edge runs
+// white-hot, base edge fades in the fighter colour (additive).
+const TRAIL_MAX = 16;
+const TRAIL_LIFE = 0.22;
+export class TrailRibbon {
+  constructor(scene) {
+    this.samples = []; // {tip:Vector3, base:Vector3, age}
+    this.positions = new Float32Array(TRAIL_MAX * 2 * 3);
+    this.colors = new Float32Array(TRAIL_MAX * 2 * 3);
+    this.alphas = new Float32Array(TRAIL_MAX * 2);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(this.positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(this.colors, 3));
+    geo.setAttribute('alpha', new THREE.BufferAttribute(this.alphas, 1));
+    const idx = [];
+    for (let i = 0; i < TRAIL_MAX - 1; i++) {
+      const a = i * 2, b = i * 2 + 1, c = i * 2 + 2, d = i * 2 + 3;
+      idx.push(a, b, c, b, d, c);
+    }
+    geo.setIndex(idx);
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      vertexShader: `
+        attribute float alpha; attribute vec3 color; varying float vA; varying vec3 vC;
+        void main(){ vC = color; vA = alpha;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `
+        varying float vA; varying vec3 vC;
+        void main(){ gl_FragColor = vec4(vC, vA); }`,
+    });
+    this.mesh = new THREE.Mesh(geo, mat);
+    this.mesh.frustumCulled = false;
+    this.color = new THREE.Color(0xffffff);
+    scene.add(this.mesh);
+  }
+
+  push(tip, base, colorHex) {
+    this.color.set(colorHex);
+    // Hitstop freezes the tip mid-swing: don't stack identical samples
+    // (they degenerate the strip into a static blob at the hit pose).
+    const top = this.samples[0];
+    if (top && top.tip.distanceToSquared(tip) < 1e-8 && top.base.distanceToSquared(base) < 1e-8) return;
+    this.samples.unshift({ tip: tip.clone(), base: base.clone(), age: 0 });
+    if (this.samples.length > TRAIL_MAX) this.samples.pop();
+  }
+
+  update(dt) {
+    for (const sm of this.samples) sm.age += dt;
+    while (this.samples.length && this.samples[this.samples.length - 1].age > TRAIL_LIFE) this.samples.pop();
+    const n = this.samples.length;
+    const c = this.color;
+    // v2.1 anti-kite caps (defect 2): the strip's cross-width is the weapon's
+    // own tip->base span (1.35+ world units for the rapier) — clamped to a
+    // 0.55 band along the swing path; and the visible path is capped at 1.7
+    // world units, beyond which samples collapse onto the cutoff point with
+    // zero alpha. The ribbon can now only ever read as a swept band.
+    const MAX_SPAN = 0.55, MAX_PATH = 1.7;
+    let path = 0, cutX = 0, cutY = 0, cutZ = 0, cutBX = 0, cutBY = 0, cutBZ = 0, cut = false;
+    for (let i = 0; i < TRAIL_MAX; i++) {
+      const sm = this.samples[Math.min(i, Math.max(0, n - 1))];
+      const o = i * 6;
+      if (!sm || n === 0) {
+        for (let k = 0; k < 6; k++) this.positions[o + k] = 0;
+        this.alphas[i * 2] = 0; this.alphas[i * 2 + 1] = 0;
+        continue;
+      }
+      if (i > 0 && i < n) path += sm.tip.distanceTo(this.samples[i - 1].tip);
+      if (path > MAX_PATH) cut = true;
+      // Clamp the base toward the tip so the band never exceeds MAX_SPAN.
+      let bx = sm.base.x, by = sm.base.y, bz = sm.base.z;
+      const dx = bx - sm.tip.x, dy = by - sm.tip.y, dz = bz - sm.tip.z;
+      const span = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (span > MAX_SPAN) { const k = MAX_SPAN / span; bx = sm.tip.x + dx * k; by = sm.tip.y + dy * k; bz = sm.tip.z + dz * k; }
+      if (cut) {
+        this.positions[o] = cutX; this.positions[o + 1] = cutY; this.positions[o + 2] = cutZ;
+        this.positions[o + 3] = cutBX; this.positions[o + 4] = cutBY; this.positions[o + 5] = cutBZ;
+        this.alphas[i * 2] = 0; this.alphas[i * 2 + 1] = 0;
+        continue;
+      }
+      cutX = sm.tip.x; cutY = sm.tip.y; cutZ = sm.tip.z; cutBX = bx; cutBY = by; cutBZ = bz;
+      this.positions[o] = sm.tip.x; this.positions[o + 1] = sm.tip.y; this.positions[o + 2] = sm.tip.z;
+      this.positions[o + 3] = bx; this.positions[o + 4] = by; this.positions[o + 5] = bz;
+      const fade = Math.max(0, 1 - sm.age / TRAIL_LIFE) * (1 - i / TRAIL_MAX);
+      // Tip edge: white-hot. Base edge: fighter colour, fainter.
+      this.colors[o] = 1; this.colors[o + 1] = 0.97; this.colors[o + 2] = 0.92;
+      this.colors[o + 3] = c.r; this.colors[o + 4] = c.g; this.colors[o + 5] = c.b;
+      this.alphas[i * 2] = fade * 0.62;
+      this.alphas[i * 2 + 1] = fade * 0.2;
+    }
+    this.mesh.geometry.attributes.position.needsUpdate = true;
+    this.mesh.geometry.attributes.color.needsUpdate = true;
+    this.mesh.geometry.attributes.alpha.needsUpdate = true;
+    this.mesh.visible = n > 1;
+  }
+}
+
+// ---- v2: impact star flashes ----
+// A 4-point glint star that pops and dies in ~0.1 s at the hit point — the
+// impact-frame shape KOF-style hits flash for a frame or two.
+function starTexture() {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = 128;
+  const ctx = cv.getContext('2d');
+  const g = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+  g.addColorStop(0, 'rgba(255,255,255,0.9)');
+  g.addColorStop(0.25, 'rgba(255,255,255,0.35)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  ctx.fillStyle = 'rgba(255,255,255,1)';
+  ctx.beginPath();
+  const R = 60, r = 9;
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2 - Math.PI / 2;
+    const rad = i % 2 === 0 ? R : r;
+    const x = 64 + Math.cos(a) * rad, y = 64 + Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
+  const tex = new THREE.CanvasTexture(cv);
+  return tex;
+}
+
+export class StarFlashes {
+  constructor(scene) {
+    this.pool = [];
+    const tex = starTexture();
+    for (let i = 0; i < 10; i++) {
+      const m = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({ map: tex, color: 0xffffff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }),
+      );
+      m.visible = false;
+      scene.add(m);
+      this.pool.push({ mesh: m, life: 0, maxLife: 0.11, scale0: 1, spin: 0 });
+    }
+    this.cursor = 0;
+    this.rand = Math.random;
+  }
+
+  spawn(x, y, z, colorHex, scale = 1) {
+    const s = this.pool[this.cursor];
+    this.cursor = (this.cursor + 1) % this.pool.length;
+    s.mesh.position.set(x, y, z);
+    s.mesh.material.color.set(colorHex);
+    s.mesh.rotation.z = this.rand() * Math.PI;
+    s.life = s.maxLife;
+    s.scale0 = scale;
+    s.spin = (this.rand() - 0.5) * 6;
+    s.mesh.visible = true;
+  }
+
+  update(dt) {
+    for (const s of this.pool) {
+      if (s.life <= 0) { s.mesh.visible = false; continue; }
+      s.life -= dt;
+      const p = Math.max(0, 1 - s.life / s.maxLife);
+      const sc = s.scale0 * (0.35 + 1.05 * Math.sin(Math.min(1, p * 1.2) * Math.PI * 0.5));
+      s.mesh.scale.setScalar(sc);
+      s.mesh.material.opacity = Math.pow(1 - p, 1.4) * 0.95;
+      s.mesh.rotation.z += s.spin * dt;
+      s.mesh.lookAt(s.mesh.position.x, s.mesh.position.y, 5);
+    }
+  }
+}

@@ -9,11 +9,13 @@ import { GameRenderer, W, H } from './render.js';
 import { KeyboardInput, P1_KEYS, P2_KEYS } from './input.js';
 import { AudioEngine } from './audio.js';
 import { stageShot } from './shots.js';
+import { stageClip } from './clips.js';
 import { FIGHTER_ORDER, STAGE_ORDER, STEP } from './config.js';
 import { mulberry32 } from './random.js';
 
 const params = new URLSearchParams(location.search);
 const shotName = params.get('shot');
+const clipName = params.get('clip');
 const seed = parseInt(params.get('seed') || '1', 10);
 
 const canvas3d = document.getElementById('gl');
@@ -30,7 +32,79 @@ window.addEventListener('resize', fit);
 fit();
 
 // ---------------- Shot mode: stage one frozen frame, then stop. ----------------
-if (shotName) {
+// ---- clip mode (motion evidence): step a staged director scenario at a
+// fixed 60 Hz from rAF; sets document.title='CLIP-DONE' when finished and
+// exposes window.__clipStats so the capture tool can verify the content. ----
+function runClip(name) {
+  const sc = stageClip(name, seed);
+  if (!sc) { document.title = 'CLIP-DONE'; return; }
+  renderer.buildWorld(sc.match.stageId);
+  renderer.particles.rand = mulberry32(seed * 101 + 7);
+  // Clip capture renders at the webm's native 854x480 (capture.py encodes
+  // 854x480 either way): per-step sim-locked sync multiplies the render
+  // count ~7x vs the old batched loop, and under software GL the 720p
+  // frame cost dominates wall-clock. Aspect is unchanged (16:9), so the
+  // framing/composition is identical — only the raster is smaller.
+  renderer.renderer.setSize(854, 480, false);
+  renderer.post.resize(854, 480);
+  renderer.camera.aspect = 854 / 480;
+  renderer.camera.updateProjectionMatrix();
+  const stats = { hits: 0, blocks: 0, moves: [] };
+  const moveSet = new Set();
+  // Sim-locked frame capture for the evidence clips: ONE sim step per rAF,
+  // one sync per step, one JPEG every 2nd sim frame (= 30 fps of game time).
+  // v2.1 (defects 1+2): the old loop batched many sim steps per rAF and
+  // synced once, so render-side clocks (KO fall, trail ages, ghosts) ran on
+  // sync time instead of game time and per-step events (landings, hits)
+  // were overwritten before the renderer ever saw them — a 0.4 s fall fell
+  // entirely between two syncs and a 0.22 s trail lived ~3 s of game time.
+  // Per-step sync makes every render clock a game-time clock and delivers
+  // every event. Host speed no longer matters: rAF just runs slower.
+  const wantCapture = params.get('capture') === '1';
+  const frames64 = [];
+  let frames = 0;
+  let finished = false;
+  const syncOpts = { modeLabel: sc.label, tierLabel: sc.tier };
+  // Movement showcase: pull the camera back/up so the full jump arc stays
+  // in frame (the default framing cropped the apex for ~13 frames).
+  if (name === 'movement') { syncOpts.camZ = 7.3; syncOpts.camY = 2.5; syncOpts.lookY = 1.85; }
+  // Throw showcase: the pair meets near the right side and the +120 px
+  // throw carries the defender past the default frame edge — pull back so
+  // the arc, the knockdown and the get-up all stay in frame.
+  if (name === 'throw') { syncOpts.camZ = 5.9; syncOpts.lookY = 1.15; }
+  function grab() {
+    if (wantCapture && frames % 2 === 0) frames64.push(canvas3d.toDataURL('image/jpeg', 0.72));
+  }
+  renderer.sync(sc.match, 0, syncOpts); // frame 0: staged opening state
+  grab();
+  function frame() {
+    if (frames < sc.maxFrames) {
+      sc.match.step([sc.providers[0](sc.match, 0), sc.providers[1](sc.match, 1)]);
+      for (const ev of sc.match.events) {
+        if (ev.type === 'hit') { stats.hits += 1; if (!moveSet.has(ev.move)) { moveSet.add(ev.move); stats.moves.push(ev.move); } }
+        if (ev.type === 'block') stats.blocks += 1;
+      }
+      frames += 1;
+    }
+    renderer.sync(sc.match, STEP, syncOpts);
+    grab();
+    if (!finished && (sc.done(sc.match, frames) || frames >= sc.maxFrames)) {
+      finished = true;
+      stats.frames = frames; // sim frames stepped (60 Hz) — capture paces the webm from this
+      window.__clipStats = stats;
+      if (wantCapture) window.__clipFrames = frames64;
+      document.title = 'CLIP-DONE';
+      document.getElementById('status').textContent = `clip ${name} done`;
+      return;
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+if (clipName) {
+  runClip(clipName);
+} else if (shotName) {
   renderer.particles.rand = mulberry32(seed * 101 + 7);
   let modeLabel = 'VERSUS';
   if (shotName === 'select') {
