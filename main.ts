@@ -1,15 +1,21 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// LUMEN CLASH — entry for the make.fun competition
+// best-two-player-fighting-game-20261129-1200 (Node 22, standard library only).
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+// The game: four lampwright duelists (BRASA, VESK, ORIN, TALLOW) whose
+// weapons, sparks and trails are made of their own light. Every fighter owns
+// six attacks specified by full frame data — 24 attacks in all — on top of
+// universal throws, dashes, jumps and high/low blocking. Fights play out on
+// three stages (The Drowned Promenade, The Foundry, The Rooftops), against a
+// three-tier AI ladder (SPARK, FLAME, BEACON) or a second player sharing the
+// same keyboard. The game lives in this directory's game/ folder as static
+// files a desktop browser runs offline (three.js vendored in game/vendor/,
+// zero network requests); game/index.html is the door.
+//
+// This program is the hand-in: it copies game/ and screenshots/ from beside
+// this file into the output directory and writes dossier.json there — the
+// summary the judge reads — using the vendored make.fun library. To preview
+// the hand-in outside the grader's container, point MAKEFUN_OUTPUT_DIR at a
+// scratch folder:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
