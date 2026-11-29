@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<link rel="icon" href="data:,">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LUMEN CLASH — a two-player fighting game: 4 lampwright fighters, 24 attacks with full frame data, 3 stages, local versus on one keyboard + a 3-tier AI ladder, best-of-3 rounds</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0B0D12; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  #gl, #hud { position: absolute; width: 1280px; height: 720px; display: block; }
+  #hud { pointer-events: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+<script type="importmap">
+  { "imports": { "three": "./vendor/three.module.min.js" } }
+</script>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl" width="1280" height="720" aria-label="LUMEN CLASH: a two-player fighting game"></canvas>
+  <canvas id="hud" width="1280" height="720" aria-hidden="true"></canvas>
+</div>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
