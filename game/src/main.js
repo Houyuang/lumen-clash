@@ -10,7 +10,8 @@ import { KeyboardInput, P1_KEYS, P2_KEYS } from './input.js';
 import { AudioEngine } from './audio.js';
 import { stageShot } from './shots.js';
 import { stageClip } from './clips.js';
-import { FIGHTER_ORDER, STAGE_ORDER, STEP } from './config.js';
+import { STAGE_ORDER, STEP } from './config.js';
+import { ROSTER } from './roster.js';
 import { mulberry32 } from './random.js';
 
 const params = new URLSearchParams(location.search);
@@ -36,7 +37,13 @@ fit();
 // fixed 60 Hz from rAF; sets document.title='CLIP-DONE' when finished and
 // exposes window.__clipStats so the capture tool can verify the content. ----
 function runClip(name) {
-  const sc = stageClip(name, seed);
+  // The roster sampler can be captured in segment parts (seg/endseg URL
+  // params) so a long evidence capture survives as shorter pieces that
+  // the capture tool concatenates; the default is the full run.
+  const segOpts = name === 'roster'
+    ? { startSeg: parseInt(params.get('seg') || '0', 10), endSeg: parseInt(params.get('endseg') || '4', 10) }
+    : undefined;
+  const sc = stageClip(name, seed, segOpts);
   if (!sc) { document.title = 'CLIP-DONE'; return; }
   renderer.buildWorld(sc.match.stageId);
   renderer.particles.rand = mulberry32(seed * 101 + 7);
@@ -102,14 +109,35 @@ function runClip(name) {
   requestAnimationFrame(frame);
 }
 
-if (clipName) {
+if (params.get('sweep')) {
+  // Pose-sweep tooling (clipping pass verification): results on
+  // window.__sweep, completion signalled via the title.
+  import('./sweep.js').then((sw) => {
+    const dbg = params.get('debug');
+    const prb = params.get('probe');
+    const flr = params.get('floor');
+    if (flr) {
+      const [cid, mk] = flr.split(':');
+      window.__sweep = { floor: sw.floorDebug(renderer, cid, mk) };
+    } else if (prb) {
+      window.__sweep = { probe: sw.probe(renderer, prb) };
+    } else if (dbg) {
+      const [cid, mk, did, gp] = dbg.split(':');
+      window.__sweep = { debug: sw.debugClamp(renderer, cid, mk, did || 'porcelain', gp ? parseFloat(gp) : 0.62) };
+    } else {
+      window.__sweep = sw.runSweep(renderer);
+    }
+    document.title = 'SWEEP-DONE';
+    document.getElementById('status').textContent = 'sweep done';
+  });
+} else if (clipName) {
   runClip(clipName);
 } else if (shotName) {
   renderer.particles.rand = mulberry32(seed * 101 + 7);
   let modeLabel = 'VERSUS';
   if (shotName === 'select') {
-    renderer.renderSelect([0, 1], 'promenade', 1.7);
-    renderer.renderSelect([0, 1], 'promenade', 1.7);
+    renderer.renderSelect({ p1: 0, p2: 7 }, 'promenade', 1.7);
+    renderer.renderSelect({ p1: 0, p2: 7 }, 'promenade', 1.7);
   } else {
     const { match } = stageShot(shotName, seed);
     if (shotName === 'super') modeLabel = 'VERSUS — SUPER';
@@ -137,16 +165,19 @@ function runGame() {
   const p2kb = new KeyboardInput(P2_KEYS);
   let screen = 'title';
   let match = null;
-  let p1Id = 'brasa', p2Id = 'vesk', stageId = 'promenade';
-  let trial = null; // { idx, opponents: [{fighter, tier}], wins }
+  // v4: selection state is a ROSTER index per player (grid order); the
+  // sim only ever receives the picked duelist's discipline.
+  let p1Idx = 0, p2Idx = 7, stageId = 'promenade';
+  let trial = null; // { idx, opponents: [{char, tier}], wins }
   let attract = null;
   let prevPhase = '';
   let paused = false;
   let slowmo = 0; // frames of KO slow-mo remaining (render-side pacing)
   let acc = 0, last = performance.now();
 
-  function newMatch(a, b, stage, s) {
+  function newMatch(a, b, stage, s, chars) {
     match = new Match(a, b, stage, s);
+    if (chars) match.chars = chars; // render-side roster picks; the sim ignores this
     renderer.buildWorld(stage);
     renderer.announce = { text: `ROUND 1`, sub: 'FIGHT!', until: 1.5 };
     prevPhase = '';
@@ -155,24 +186,40 @@ function runGame() {
   function startVersus() {
     screen = 'fight';
     trial = null;
-    newMatch(p1Id, p2Id, stageId, (Math.random() * 1e9) | 0);
+    const c1 = ROSTER[p1Idx], c2 = ROSTER[p2Idx];
+    newMatch(c1.discipline, c2.discipline, stageId, (Math.random() * 1e9) | 0, [c1.id, c2.id]);
   }
   function startTrial() {
-    const others = FIGHTER_ORDER.filter((f) => f !== p1Id);
-    trial = { idx: 0, opponents: [
-      { fighter: others[0], tier: 'SPARK' },
-      { fighter: others[1], tier: 'FLAME' },
-      { fighter: others[2], tier: 'BEACON' },
-      { fighter: p1Id, tier: 'BEACON' },
-    ], wins: 0 };
+    // The ladder draws opponents from across the whole roster (never the
+    // player's own duelist), tiers rising SPARK -> BEACON.
+    const me = ROSTER[p1Idx].id;
+    const pool = ROSTER.filter((c) => c.id !== me);
+    const picks = [pool[2], pool[7], pool[11], pool[15], pool[19], pool[22]];
+    const tiers = ['SPARK', 'SPARK', 'FLAME', 'FLAME', 'BEACON', 'BEACON'];
+    trial = { idx: 0, opponents: picks.map((c, i) => ({ char: c.id, discipline: c.discipline, tier: tiers[i] })), wins: 0 };
     screen = 'fight';
     const o = trial.opponents[0];
-    newMatch(p1Id, o.fighter, STAGE_ORDER[0], (Math.random() * 1e9) | 0);
+    newMatch(ROSTER[p1Idx].discipline, o.discipline, STAGE_ORDER[0], (Math.random() * 1e9) | 0, [me, o.char]);
+  }
+  // Attract mode cycles roster matchups (fresh pairing + stage each time).
+  const ATTRACT_PAIRS = [
+    ['goliath', 'porcelain'], ['hanako', 'jin'], ['magma', 'ocelot'], ['lumen', 'kenji'],
+    ['frost', 'willow'], ['tinny', 'rae'], ['vitra', 'miro'], ['pressure', 'zahir'],
+    ['kuro', 'cera'], ['verde', 'mama'], ['bruno', 'oriko'], ['vesper', 'willow'],
+  ];
+  let attractIdx = 0;
+  function nextAttract() {
+    const [a, b] = ATTRACT_PAIRS[attractIdx % ATTRACT_PAIRS.length];
+    const stage = STAGE_ORDER[attractIdx % STAGE_ORDER.length];
+    attractIdx += 1;
+    const m = new Match(ROSTER.find((c) => c.id === a).discipline, ROSTER.find((c) => c.id === b).discipline, stage, 42 + attractIdx * 7);
+    m.chars = [a, b];
+    renderer.buildWorld(stage);
+    return m;
   }
   function startAttract() {
     screen = 'attract';
-    attract = new Match('brasa', 'orin', 'promenade', 42);
-    renderer.buildWorld('promenade');
+    attract = nextAttract();
   }
 
   const ai1 = aiProvider('FLAME', 11);
@@ -191,15 +238,23 @@ function runGame() {
       return;
     }
     if (screen === 'select') {
-      const fi = FIGHTER_ORDER.indexOf(p1Id);
-      const fj = FIGHTER_ORDER.indexOf(p2Id);
+      // Grid navigation: rows are disciplines, columns wrap within a row.
+      const moveCursor = (idx, dc, dr) => {
+        const row = Math.min(3, Math.max(0, Math.floor(idx / 6) + dr));
+        const col = (idx % 6 + dc + 6) % 6;
+        return row * 6 + col;
+      };
       const si = STAGE_ORDER.indexOf(stageId);
-      if (e.code === 'KeyA') p1Id = FIGHTER_ORDER[(fi + 3) % 4];
-      if (e.code === 'KeyD') p1Id = FIGHTER_ORDER[(fi + 1) % 4];
-      if (e.code === 'ArrowLeft') p2Id = FIGHTER_ORDER[(fj + 3) % 4];
-      if (e.code === 'ArrowRight') p2Id = FIGHTER_ORDER[(fj + 1) % 4];
-      if (e.code === 'KeyW') stageId = STAGE_ORDER[(si + 3) % 3];
-      if (e.code === 'KeyS') stageId = STAGE_ORDER[(si + 1) % 3];
+      if (e.code === 'KeyA') p1Idx = moveCursor(p1Idx, -1, 0);
+      if (e.code === 'KeyD') p1Idx = moveCursor(p1Idx, 1, 0);
+      if (e.code === 'KeyW') p1Idx = moveCursor(p1Idx, 0, -1);
+      if (e.code === 'KeyS') p1Idx = moveCursor(p1Idx, 0, 1);
+      if (e.code === 'ArrowLeft') p2Idx = moveCursor(p2Idx, -1, 0);
+      if (e.code === 'ArrowRight') p2Idx = moveCursor(p2Idx, 1, 0);
+      if (e.code === 'ArrowUp') p2Idx = moveCursor(p2Idx, 0, -1);
+      if (e.code === 'ArrowDown') p2Idx = moveCursor(p2Idx, 0, 1);
+      if (e.code === 'KeyZ') stageId = STAGE_ORDER[(si + 2) % 3];
+      if (e.code === 'KeyX') stageId = STAGE_ORDER[(si + 1) % 3];
       if (e.code === 'Enter') startVersus();
       if (e.code === 'KeyT') startTrial();
       if (e.code === 'Escape') screen = 'title';
@@ -223,7 +278,7 @@ function runGame() {
 
   function modeLabel() {
     if (screen === 'attract') return 'ATTRACT — AI vs AI';
-    if (trial) return `LANTERN TRIAL — MATCH ${trial.idx + 1}/4`;
+    if (trial) return `LANTERN TRIAL — MATCH ${trial.idx + 1}/${trial.opponents.length}`;
     return 'VERSUS — LOCAL 2P';
   }
   function tierLabel() {
@@ -242,22 +297,22 @@ function runGame() {
       // Title: attract match running behind the poster; select: posed roster.
       if (screen === 'title') {
         // Attract match behind the poster — do NOT switch screens here.
-        if (!attract) { attract = new Match('brasa', 'orin', 'promenade', 42); renderer.buildWorld('promenade'); }
+        if (!attract) attract = nextAttract();
         acc += dt;
         while (acc >= STEP) {
           attract.step([ai1(attract, 0), ai2(attract, 1)]);
           acc -= STEP;
-          if (attract.phase === 'matchEnd') { attract = new Match('vesk', 'tallow', 'foundry', 43); renderer.buildWorld('foundry'); }
+          if (attract.phase === 'matchEnd') attract = nextAttract();
         }
         renderer.sync(attract, STEP, { modeLabel: 'LUMEN CLASH', tierLabel: '' });
         const c = renderer.hctx;
         c.fillStyle = 'rgba(10,12,18,0.45)';
         c.fillRect(0, 0, W, H);
         renderer.text('LUMEN CLASH', W / 2, 200, '900 88px Arial', '#F2EDE3', '#14161F', 'center');
-        renderer.text('4 LAMPWRIGHT FIGHTERS  ·  24 ATTACKS  ·  3 STAGES  ·  3-TIER AI LADDER', W / 2, 240, '700 18px Arial', '#FFD76B', '#14161F', 'center');
+        renderer.text('24 DUELISTS  ·  4 DISCIPLINES  ·  3 STAGES  ·  3-TIER AI LADDER', W / 2, 240, '700 18px Arial', '#FFD76B', '#14161F', 'center');
         renderer.text('ENTER — CHARACTER SELECT      A — ATTRACT MODE', W / 2, 640, '700 18px Arial', '#F2EDE3', '#14161F', 'center');
       } else {
-        renderer.renderSelect([FIGHTER_ORDER.indexOf(p1Id), FIGHTER_ORDER.indexOf(p2Id)], stageId, now / 1000);
+        renderer.renderSelect({ p1: p1Idx, p2: p2Idx }, stageId, now / 1000);
       }
       return;
     }
@@ -267,7 +322,7 @@ function runGame() {
       while (acc >= STEP) {
         attract.step([ai1(attract, 0), ai2(attract, 1)]);
         acc -= STEP;
-        if (attract.phase === 'matchEnd') { attract = new Match('vesk', 'tallow', 'foundry', 43); renderer.buildWorld('foundry'); }
+        if (attract.phase === 'matchEnd') attract = nextAttract();
       }
       renderer.sync(attract, STEP, { modeLabel: modeLabel(), tierLabel: tierLabel() });
       return;
@@ -304,7 +359,7 @@ function runGame() {
             trial.idx += 1;
             if (trial.idx < trial.opponents.length) {
               const o = trial.opponents[trial.idx];
-              setTimeout(() => { newMatch(p1Id, o.fighter, STAGE_ORDER[trial.idx % 3], (Math.random() * 1e9) | 0); trialAI = null; }, 60);
+              setTimeout(() => { newMatch(ROSTER[p1Idx].discipline, o.discipline, STAGE_ORDER[trial.idx % 3], (Math.random() * 1e9) | 0, [ROSTER[p1Idx].id, o.char]); trialAI = null; }, 60);
             }
           } else {
             trial = null; // trial failed; back to versus flow on rematch

@@ -54,10 +54,12 @@ function runTo(match, steps, frames) {
   return match;
 }
 
-// Shot 1 (cover): BRASA's Kiln Maul connecting on VESK at hitstop frame 2.
+// Shot 1 (action): the BRASA discipline's Kiln Maul connecting at hitstop
+// frame 2 — MAGMA (BRASA discipline) vs ZAHIR (VESK discipline) in v4.
 // BRASA walks in and mauls; VESK walks in to meet him. Frozen mid-hitstop.
 export function stageImpact(seed = 1) {
   const match = new Match('brasa', 'vesk', 'promenade', seed);
+  match.chars = ['magma', 'zahir'];
   // Fighters start at -190/+190. BRASA walks right (~175px/s = 2.9px/f); VESK
   // walks left. They meet near centre around frame 200; the maul lands ~frame 230.
   // Scripted approach: hold toward each other, then BRASA heavy.
@@ -107,6 +109,7 @@ export function stageSuper(seed = 1) {
 
 function stageSuperOnce(seed = 1) {
   const match = new Match('orin', 'tallow', 'foundry', seed);
+  match.chars = ['frost', 'willow']; // BROTHER FROST's cage vs WILLOW (v4 cast)
   const p1 = aiProvider('FLAME', seed * 3 + 1);
   const p2 = aiProvider('FLAME', seed * 5 + 2);
   let frames = 0;
@@ -131,9 +134,11 @@ function stageSuperOnce(seed = 1) {
   return { match, frames, superUsed };
 }
 
-// Shot 3: KO frame — TALLOW down in slow-mo burst of VESK's cyan.
+// Shot 3: KO frame — the TALLOW-discipline duelist down in the burst of
+// the VESK-discipline winner's colour (PORCELAIN over BISHOP CERA in v4).
 export function stageKO(seed = 1) {
   const match = new Match('vesk', 'tallow', 'rooftops', seed);
+  match.chars = ['porcelain', 'cera'];
   const p1 = aiProvider('BEACON', seed * 3 + 1);
   const p2 = aiProvider('SPARK', seed * 5 + 2);
   let frames = 0;
@@ -155,7 +160,8 @@ export function stageKO(seed = 1) {
   return { match, frames };
 }
 
-// Shot 4: select screen (rendered by renderSelect, not a match).
+// Shot 4: select screen (rendered by renderSelect, not a match) — the
+// roster grid is the breadth shot in v4.
 export const SELECT_SHOT = { name: 'select', fighters: Object.keys(FIGHTERS) };
 
 export function stageShot(name, seed = 1) {

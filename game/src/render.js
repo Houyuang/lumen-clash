@@ -6,8 +6,10 @@
 import * as THREE from 'three';
 import { FIGHTERS, STAGES, PALETTE } from './config.js';
 import { MOVES } from './framedata.js';
-import { buildFighter, applyPose } from './fighters.js';
-import { buildStage, buildAmbient, updateAmbient } from './stages.js';
+import { buildFighter, applyPose, capsuleRadius, MOVE_FAMILY } from './fighters.js';
+import { ROSTER, ROSTER_BY_ID, DISCIPLINE_LABEL, DEFAULT_CHAR, slotDisplay } from './roster.js';
+import { makeEnvironment } from './envmap.js';
+import { buildStage, buildAmbient, updateAmbient, updateStage } from './stages.js';
 import { ParticleSystem, TrailRibbon, StarFlashes } from './particles.js';
 import { PostChain } from './post.js';
 import { mulberry32 } from './random.js';
@@ -43,6 +45,8 @@ export class GameRenderer {
     // fogged the dark stages. 1.0 keeps mid-tones on the fighters.
     this.renderer.toneMappingExposure = 1.0;
     this.scene = new THREE.Scene();
+    // v4: the roster's metals / chrome / crystal need a reflection source.
+    this.scene.environment = makeEnvironment(this.renderer);
     this.camera = new THREE.PerspectiveCamera(40, W / H, 0.1, 100);
     this.camera.position.set(0, 1.7, 4.1);
     this.post = new PostChain(this.renderer, W, H);
@@ -51,10 +55,18 @@ export class GameRenderer {
     this.time = 0;
     this.flash = 0;
     this.flashColor = 0xffffff;
+    // v3 (merged in v5): render-side camera trauma boost — added on top of
+    // the sim's trauma for the events the sim leaves at zero (KO, launcher
+    // landings, throws, groundCrack). Decays exponentially in real time
+    // (sync dt) and snaps to exactly 0 so the shake always returns to rest.
+    this.traumaBoost = 0;
     this.dmgNumbers = []; // {wx, wy, text, life, color}
     this.announce = null; // {text, sub, until}
     this.stageId = 'promenade';
-    this.fighters = [];
+    // v4: duelist models are built on demand and cached (24 in the roster,
+    // only two ever on stage). Key: charId, or charId#alt for the mirror
+    // colour-shift instance.
+    this.figCache = new Map();
     this.ambient = null;
     this.mode = 'fight'; // fight | select
     this.selectCursors = [0, 1];
@@ -67,12 +79,17 @@ export class GameRenderer {
     this.ghosts = [];
     this.fovT = 0;
     this.frameNo = 0;
-    // ORIN Prism Bolt projectiles (the sim spawns them; v1 never drew them).
+    // ORIN-discipline projectiles (the sim spawns them; v1 never drew
+    // them). Per-mesh materials in v4: the bolt is tinted to whichever
+    // duelist cast it, so any ORIN-discipline fighter's bolt reads as
+    // theirs while rendering and flying exactly as before.
     this.projMeshes = [];
     {
       const geo = new THREE.OctahedronGeometry(0.1);
-      const matP = new THREE.MeshStandardMaterial({ color: 0x2a1e40, emissive: new THREE.Color(FIGHTERS.orin.color), emissiveIntensity: 2.4, roughness: 0.2 });
-      for (let i = 0; i < 3; i++) { const m = new THREE.Mesh(geo, matP); m.visible = false; this.scene.add(m); this.projMeshes.push(m); }
+      for (let i = 0; i < 3; i++) {
+        const matP = new THREE.MeshStandardMaterial({ color: 0x2a1e40, emissive: new THREE.Color(FIGHTERS.orin.color), emissiveIntensity: 2.4, roughness: 0.2 });
+        const m = new THREE.Mesh(geo, matP); m.visible = false; this.scene.add(m); this.projMeshes.push(m);
+      }
     }
     this.buildWorld('promenade');
   }
@@ -83,7 +100,224 @@ export class GameRenderer {
       thrownT: -1, throwFromX: 0, throwWhiff: false,
       launched: false, launchT: 0, downT: -1,
       koT: -1, koDust: false, walkDir: 1, lastX: null,
+      // Contact layer (clipping + collision-feel passes): contactT counts
+      // frames since this fighter's strike last connected (rebound /
+      // absorb); hitBand/hitKind describe the last hit TAKEN (banded
+      // flinch); bumpT drives the body-bump lean; pushOff is the render
+      // half-step a blocked defender takes.
+      contactT: -1, hitBand: 'mid', hitKind: null, bumpT: -1, pushOff: 0,
     };
+  }
+
+  // v4 roster: build a duelist's model on first use, cache it after.
+  figFor(charId, alt = false) {
+    const key = alt ? `${charId}#alt` : charId;
+    let f = this.figCache.get(key);
+    if (!f) {
+      f = buildFighter(charId, { alt });
+      f.group.visible = false;
+      this.scene.add(f.group);
+      this.figCache.set(key, f);
+    }
+    return f;
+  }
+
+  // The model for a match slot: the roster pick when the match carries
+  // one (match.chars, set by main/shots/clips — the sim never sees it),
+  // the discipline's default duelist otherwise. A mirror pick gives P2
+  // the colour-shifted instance.
+  slotFig(match, i) {
+    const chars = match.chars;
+    const cid = (chars && chars[i]) || DEFAULT_CHAR[match.fighters[i].id];
+    const alt = !!(chars && i === 1 && chars[0] && chars[0] === chars[1]);
+    return this.figFor(cid, alt);
+  }
+
+  hideAllFigs() {
+    for (const f of this.figCache.values()) f.group.visible = false;
+  }
+
+  // ---- Contact layer (clipping + collision feel) ----
+  // The sim's hit model is 2D (an x-distance and a fixed height), but the
+  // gallery bodies are 3D and broad: a strike whose hitbox connects at a
+  // 62 px gap can present its tip a full weapon-length past the defender's
+  // chest. This layer keeps the PRESENTATION honest: bodies are capsules
+  // in the fight plane, strikes rest on the capsule surface, and every
+  // impact effect spawns at that one surface point.
+  capsulePen(fig, px_, py_) {
+    const baseY = fig.group.position.y;
+    const y0 = baseY + 0.22, y1 = baseY + 1.72 * fig.def.height;
+    const cy = Math.max(y0, Math.min(y1, py_));
+    const dx = px_ - fig.group.position.x, dy = py_ - cy;
+    const dist = Math.hypot(dx, dy);
+    return { dist, ax: fig.group.position.x, ay: cy, nx: dist > 1e-4 ? dx / dist : 1, ny: dist > 1e-4 ? dy / dist : 0 };
+  }
+
+  bandOf(fig, cy) {
+    const f = (cy - fig.group.position.y) / Math.max(0.5, fig.def.height);
+    return f > 1.25 ? 'high' : f > 0.62 ? 'mid' : 'low';
+  }
+
+  // During a move's active frames, stop the presented strike at the
+  // defender's capsule surface: shorten the weapon toward the hand and
+  // flex the elbow until neither tip nor hand sits inside the capsule.
+  // The hitstop freeze then holds the pose exactly at contact. Stores
+  // the surface point in this.contact[i] for the event FX.
+  clampContact(i, figs, sfs) {
+    const fig = figs[i], sf = sfs[i];
+    const mv = sf.moveKey ? MOVES[sf.id][sf.moveKey] : null;
+    if (!mv || mv.projectile) return;
+    if (sf.state !== 'attack' && sf.state !== 'jump') return;
+    const mf = sf.moveFrame;
+    if (mf < mv.s - 1 || mf > mv.s + mv.a + 1) return;
+    const dFig = figs[1 - i], dSf = sfs[1 - i];
+    if (dSf.state === 'ko') return;
+    const r = capsuleRadius(dFig);
+    const j = fig.joints;
+    // The striking point is the weapon tip — except the jab family,
+    // which strikes with the LEFT fist while the right hand guards:
+    // clamping the guard arm would bend it INTO the defender.
+    const fam = (MOVE_FAMILY[sf.id] && MOVE_FAMILY[sf.id][sf.moveKey] || [])[0];
+    const isJab = fam === 'jab';
+    const tipObj = isJab ? j.handL : j.weaponTip;
+    const handObj = isJab ? j.handL : j.weapon;
+    const elbow = isJab ? j.elbowL : j.elbowR;
+    const shoulder = isJab ? j.shoulderL : j.shoulderR;
+    // Attacker's side of the defender's axis (-1 = attacker is left).
+    const atkSide = fig.group.position.x <= dFig.group.position.x ? -1 : 1;
+    const measure = () => {
+      // getWorldPosition refreshes each joint's ancestor chain only —
+      // the clamp reads nothing else, and a full-subtree update per
+      // measure (up to ~10 per frame across both fighters) is real
+      // render-thread cost for zero extra information.
+      const T = new THREE.Vector3(); tipObj.getWorldPosition(T);
+      const Hp = new THREE.Vector3(); handObj.getWorldPosition(Hp);
+      const pT = this.capsulePen(dFig, T.x, T.y);
+      const pH = this.capsulePen(dFig, Hp.x, Hp.y);
+      // Clearance: tip must clear r, the hand r - 0.02. Worst wins.
+      // CROSSED points are the trap: a tip that went entirely through
+      // the defender reads dist > r again on the far side — distance
+      // alone calls it "clear" while the blade is visibly through the
+      // body. A point beside the body (|dy| <= r) on the far side of
+      // the axis gets a NEGATIVE clearance equal to its overshoot past
+      // the near surface, so the correction pipeline engages for it.
+      const clear = (P, p, rr) => {
+        const crossed = atkSide < 0 ? P.x > p.ax : P.x < p.ax;
+        if (crossed && p.dist >= rr && Math.abs(P.y - p.ay) <= rr) {
+          const dy = P.y - p.ay;
+          const need = Math.sqrt(Math.max(0.0025, rr * rr - dy * dy));
+          return -(atkSide < 0 ? P.x - (p.ax - need) : (p.ax + need) - P.x);
+        }
+        return p.dist - rr;
+      };
+      const cT = clear(T, pT, r), cH = clear(Hp, pH, r - 0.02);
+      return { T, Hp, pT, pH, cT, cH, worst: Math.min(cT, cH) };
+    };
+    // A correction step is accepted only if it improves the worst
+    // clearance without regressing either point (no trading tip for
+    // hand — the first draft's flex could feed the tip in while the
+    // hand improved).
+    const accept = (nm, m) => nm.worst > m.worst && nm.cT >= m.cT - 0.005 && nm.cH >= m.cH - 0.005;
+    let m = measure();
+    // Root yield (render space, reset next frame): shift the attacker
+    // back by the SIGNED surface overshoot of the deeper of tip/hand:
+    // a point that crossed the defender's axis must come back past the
+    // near surface, not just r - dist; points that crossed ENTIRELY
+    // through read dist > r again on the far side and count too when
+    // they sit beside the body (|dy| <= r).
+    const yieldStep = (factor) => {
+      const leftSide = fig.group.position.x <= dFig.group.position.x;
+      let shift = 0;
+      for (const P of [m.T, m.Hp]) {
+        const p = this.capsulePen(dFig, P.x, P.y);
+        const crossed = leftSide ? P.x > p.ax : P.x < p.ax;
+        if (p.dist >= r && !(crossed && Math.abs(P.y - p.ay) <= r)) continue;
+        const dy = P.y - p.ay;
+        const need = Math.sqrt(Math.max(0.0025, r * r - dy * dy)); // required |dx| from the axis
+        const over = leftSide ? P.x - (p.ax - need) : (p.ax + need) - P.x;
+        if (over > shift) shift = over;
+      }
+      if (shift > 0) {
+        fig.group.position.x += (leftSide ? -1 : 1) * Math.min(0.8, shift * factor);
+        m = measure();
+      }
+    };
+    if (m.worst < 0) {
+      // Step 1 — the bulk yield. At close range a full-extension
+      // strike's HAND can already be past the defender's surface; no
+      // weapon shortening fixes that, the root has to give ground.
+      yieldStep(0.99);
+    }
+    if (m.worst < 0 && !isJab) {
+      // Step 2 — shorten the weapon's presented length toward the
+      // surface point: a thrust's blade stops at the body. This is
+      // the natural correction for long weapons, whose tips overshoot
+      // the most at close range.
+      for (let step = 0; step < 3 && m.worst < 0; step++) {
+        const prevScale = j.weapon.scale.x;
+        // A crossed tip shortens toward the NEAR surface, not the far
+        // one its capsule normal points at.
+        const crossedT = atkSide < 0 ? m.T.x > m.pT.ax : m.T.x < m.pT.ax;
+        let tx, ty;
+        if (crossedT) {
+          const dy = m.T.y - m.pT.ay;
+          const need = Math.sqrt(Math.max(0.0025, r * r - dy * dy));
+          tx = m.pT.ax + atkSide * need; ty = m.pT.ay;
+        } else { tx = m.pT.ax + m.pT.nx * r; ty = m.pT.ay + m.pT.ny * r; }
+        const cur = Math.hypot(m.T.x - m.Hp.x, m.T.y - m.Hp.y);
+        const want = Math.hypot(tx - m.Hp.x, ty - m.Hp.y);
+        if (cur <= 0.05) break;
+        j.weapon.scale.multiplyScalar(Math.max(0.45, Math.min(1, want / cur)));
+        const nm = measure();
+        if (!accept(nm, m)) { j.weapon.scale.setScalar(prevScale); break; }
+        m = nm;
+      }
+    }
+    if (m.worst < 0) {
+      // Step 3 — flex the striking elbow (the limb stays out too),
+      // again only while clearance actually improves.
+      for (let step = 0; step < 4 && m.worst < 0; step++) {
+        const pe = elbow.rotation.x, ps = shoulder.rotation.x;
+        elbow.rotation.x -= 0.1;
+        shoulder.rotation.x += 0.03;
+        const nm = measure();
+        if (!accept(nm, m)) { elbow.rotation.x = pe; shoulder.rotation.x = ps; break; }
+        m = nm;
+      }
+    }
+    if (m.worst < 0) {
+      // Step 4 — a second, precise yield pass from the corrected
+      // pose: lands the deeper point exactly on the surface.
+      yieldStep(1.0);
+    }
+    const p = m.pT;
+    // The stored contact point sits on the surface the ATTACKER faces:
+    // for a tip that crossed through, that is the near surface, not the
+    // far-side point its capsule normal indicates.
+    const crossedT = atkSide < 0 ? m.T.x > p.ax : m.T.x < p.ax;
+    let cx, cy;
+    if (crossedT) {
+      const dy = m.T.y - p.ay;
+      const need = Math.sqrt(Math.max(0.0025, r * r - dy * dy));
+      cx = p.ax + atkSide * need; cy = p.ay;
+    } else { cx = p.ax + p.nx * r; cy = p.ay + p.ny * r; }
+    this.contact[i] = { x: cx, y: cy, z: m.T.z, band: this.bandOf(dFig, cy), frame: this.frameNo };
+  }
+
+  // The ONE contact point for an event: this frame's clamped surface
+  // point when the attacker is mid-strike; otherwise (projectile hits,
+  // trades) the sim's hit point projected onto the capsule surface.
+  contactPoint(ev, match, figs) {
+    const c = this.contact && this.contact[ev.attacker];
+    if (c && c.frame === this.frameNo) return { x: c.x, y: c.y, z: 0.35, band: c.band };
+    const dFig = figs[ev.fighter];
+    const pen = this.capsulePen(dFig, px(ev.x ?? 0), px(ev.y ?? 120));
+    const r = capsuleRadius(dFig);
+    const side = Math.sign((match.fighters[ev.attacker]?.x ?? 0) - match.fighters[ev.fighter].x) || 1;
+    const usePen = pen.dist >= 0.05;
+    const nx = usePen ? pen.nx : side, ny = usePen ? pen.ny : 0;
+    const x = pen.ax + nx * r, y = pen.ay + ny * r;
+    return { x, y, z: 0.35, band: this.bandOf(dFig, y) };
   }
 
   buildWorld(stageId) {
@@ -91,6 +325,12 @@ export class GameRenderer {
     this.fx = [this.freshFx(), this.freshFx()];
     this.prevState = ['', ''];
     this.prevY = [0, 0];
+    // Contact layer state: render separation offsets, last frame's
+    // clamped contact points, body-bump bookkeeping.
+    this.sep = [0, 0];
+    this.contact = [null, null];
+    this.prevGap = undefined;
+    this.bumpCd = 0;
     // Clear previous stage group.
     if (this.stageGroup) {
       this.scene.remove(this.stageGroup);
@@ -101,7 +341,7 @@ export class GameRenderer {
     const stage = STAGES[stageId];
     this.stageGroup = new THREE.Group();
     this.scene.add(this.stageGroup);
-    buildStage(this.stageGroup, stageId);
+    this.stageInner = buildStage(this.stageGroup, stageId);
     this.ambient = buildAmbient(this.stageGroup, stageId, mulberry32(1234));
     this.post.setStage(stage);
     if (stageId === 'foundry') {
@@ -110,10 +350,9 @@ export class GameRenderer {
       this.post.uniforms.tintAlpha.value = 0.03;
     }
     this.setupLights(stage);
-    // (Re)build fighters — all hidden until a mode makes them visible.
-    for (const f of this.fighters) this.scene.remove(f.group);
-    this.fighters = Object.keys(FIGHTERS).map((id) => buildFighter(id));
-    for (const f of this.fighters) { f.group.visible = false; this.scene.add(f.group); }
+    // Duelist models persist across worlds in the cache; hide them all
+    // until a mode makes its two visible.
+    this.hideAllFigs();
   }
 
   setupLights(stage) {
@@ -156,14 +395,56 @@ export class GameRenderer {
     this.time += dt;
     if (this.flash > 0) this.flash = Math.max(0, this.flash - dt * 9);
     const f0 = match.fighters[0], f1 = match.fighters[1];
-    const figs = [this.fighters.find((f) => f.def.id === f0.id), this.fighters.find((f) => f.def.id === f1.id)];
+    const figs = [this.slotFig(match, 0), this.slotFig(match, 1)];
+    const disp = [slotDisplay(match, 0), slotDisplay(match, 1)];
+    this.hideAllFigs();
     const sfs = [f0, f1];
     this.frameNo += 1;
+    this.contact = [null, null];
+    // Render-space body separation: the sim's pushbox holds centres
+    // >= 62 px apart, but the broad gallery bodies are wider than that.
+    // Ease the pair apart (in faster than out, so feet don't skate)
+    // until the two capsules clear; a KO'd body makes no claim.
+    if (!this.sep) this.sep = [0, 0];
+    {
+      const r0 = capsuleRadius(figs[0]), r1 = capsuleRadius(figs[1]);
+      let t0 = 0, t1 = 0;
+      const grounded = sfs[0].y < 60 && sfs[1].y < 60 && sfs[0].state !== 'ko' && sfs[1].state !== 'ko';
+      if (grounded) {
+        const need = (r0 + r1) - Math.abs(px(sfs[1].x) - px(sfs[0].x));
+        if (need > 0) {
+          const dirS = sfs[1].x >= sfs[0].x ? 1 : -1;
+          t0 = -dirS * need / 2; t1 = dirS * need / 2;
+        }
+      }
+      const targets = [t0, t1];
+      for (let i = 0; i < 2; i++) {
+        const rate = (Math.abs(targets[i]) > Math.abs(this.sep[i]) ? 3.6 : 1.8) * dt;
+        this.sep[i] += Math.max(-rate, Math.min(rate, targets[i] - this.sep[i]));
+      }
+      // Body bump: the pair arrives at the separation distance at walk /
+      // dash speed — both fighters lean back a touch and replant (dust),
+      // instead of silently sliding apart.
+      const gapNow = Math.abs(sfs[1].x - sfs[0].x);
+      if (this.bumpCd > 0) this.bumpCd -= 1;
+      if (this.prevGap !== undefined && this.bumpCd <= 0 && gapNow <= 64 && (this.prevGap - gapNow) > 1.2
+        && sfs.every((s2) => s2.state === 'walk' || s2.state === 'dash' || s2.state === 'idle')) {
+        this.fx[0].bumpT = 0; this.fx[1].bumpT = 0; this.bumpCd = 24;
+        this.particles.dust(px(sfs[0].x), 0.05, 0, 3);
+        this.particles.dust(px(sfs[1].x), 0.05, 0, 3);
+      }
+      this.prevGap = gapNow;
+    }
     for (let i = 0; i < 2; i++) {
       const fig = figs[i], sf = sfs[i];
       const fx = this.fx[i];
       const prevSt = this.prevState[i];
       fig.group.visible = true;
+      // Contact-layer timers.
+      if (fx.contactT >= 0) { fx.contactT += 1; if (fx.contactT > 6) fx.contactT = -1; }
+      if (fx.bumpT >= 0) fx.bumpT += dt;
+      fx.pushOff *= Math.pow(0.92, dt * 60);
+      if (Math.abs(fx.pushOff) < 0.002) fx.pushOff = 0;
       // Walk direction relative to facing (walk-cycle flavour).
       if (fx.lastX === null) fx.lastX = sf.x;
       const dxs = sf.x - fx.lastX;
@@ -183,13 +464,20 @@ export class GameRenderer {
       }
       if (sf.state === 'ko') fx.koT += dt;
       if (fx.launched && sf.state === 'jump' && !sf.moveKey) fx.launchT += dt;
-      if (fx.launched && sf.y === 0 && this.prevY[i] > 0) { fx.launched = false; fx.downT = 0; }
+      if (fx.launched && sf.y === 0 && this.prevY[i] > 0) {
+        fx.launched = false; fx.downT = 0;
+        // v3 (merged in v5): a launched body landing is a mid-tier impact —
+        // floor shockwave + dust + a camera nudge the sim never grants.
+        this.particles.flatRing(fig.group.position.x, 0.1, disp[i].color, 1.5, 0.3);
+        this.particles.dust(fig.group.position.x, 0.05, 0.1, 14);
+        this.traumaBoost = Math.min(1, this.traumaBoost + 0.4);
+      }
       if (fx.downT >= 0) {
         fx.downT += dt;
         fx.getup = Math.min(1, Math.max(0, (fx.downT - 0.14) / 0.3));
         if (fx.downT > 0.5 || sf.state === 'attack') { fx.downT = -1; fx.getup = -1; }
       }
-      fig.group.position.set(px(sf.x), px(sf.y), 0);
+      fig.group.position.set(px(sf.x) + this.sep[i] + fx.pushOff, px(sf.y), 0);
       fig.group.rotation.y = sf.facing > 0 ? 0 : Math.PI;
       fig.group.rotation.x = 0;
       // Body-rotation choreography: KO fall > thrown arc > knockdown > launch tumble.
@@ -213,12 +501,19 @@ export class GameRenderer {
           ? 0.055 * Math.sin((fx.koT - 0.08) / 0.24 * Math.PI)
           : 0.02;
         fig.group.position.y += hop;
-        if (fx.koT > 0.13 && !fx.koDust) { fx.koDust = true; this.particles.dust(fig.group.position.x, 0.06, 0.2, 12); }
+        if (fx.koT > 0.13 && !fx.koDust) {
+          fx.koDust = true;
+          // v3 (merged in v5): the body meeting the floor is a ground
+          // impact — dust plus a shockwave that travels ON the floor plane
+          // under the body.
+          this.particles.dust(fig.group.position.x, 0.06, 0.2, 18);
+          this.particles.flatRing(fig.group.position.x, 0.1, disp[i].color, 1.9, 0.34);
+        }
       } else if (fx.thrownT >= 0) {
         const p = Math.min(1, fx.thrownT / 0.24);
         rotZ = -0.85 * Math.sin(Math.PI * p);
         fig.group.position.y += Math.sin(Math.PI * p) * 0.5;
-        fig.group.position.x = fx.throwFromX + (px(sf.x) - fx.throwFromX) * easeInOutS(p);
+        fig.group.position.x = fx.throwFromX + (px(sf.x) - fx.throwFromX) * easeInOutS(p) + this.sep[i] + fx.pushOff;
         if (p >= 1) { fx.thrownT = -1; fx.downT = 0; }
       } else if (fx.downT >= 0) {
         rotZ = KO_TARGET * (fx.downT < 0.14 ? 1 : Math.max(0, 1 - (fx.downT - 0.14) / 0.3));
@@ -229,13 +524,32 @@ export class GameRenderer {
       fig.group.rotation.z = rotZ;
       const mv = sf.moveKey ? MOVES[sf.id][sf.moveKey] : null;
       applyPose(fig, sf, mv, this.time, fx);
-      // Weapon arc during active frames (V1).
+      // Contact clamp: the presented strike rests on the defender's
+      // capsule surface, never inside the body (clipping pass).
+      this.clampContact(i, figs, sfs);
+      // Attacker-side contact feedback (collision pass): on the frame
+      // after a connection the striking shoulder absorbs (one-frame
+      // torso compression), and over the next 2–3 frames the weapon
+      // rebounds off the surface — elbow flex + a reach dip — before
+      // the recovery continues.
+      if (fx.contactT === 1) {
+        fig.joints.torso.scale.x *= 1.04; fig.joints.torso.scale.z *= 1.04; fig.joints.torso.scale.y *= 0.96;
+        fig.joints.shoulderR.rotation.x += 0.10;
+      }
+      if (fx.contactT >= 1 && fx.contactT <= 3) {
+        const dk = [1, 0.6, 0.3][fx.contactT - 1];
+        fig.joints.elbowR.rotation.x -= 0.12 * dk;
+        fig.joints.weapon.scale.multiplyScalar(1 - 0.07 * dk);
+      }
+      // Weapon arc during active frames (V1). v3 (merged in v5): opacity
+      // graded by move class — lights whisper, heavies/supers shout.
       if (sf.state === 'attack' && mv && sf.moveFrame >= mv.s && sf.moveFrame < mv.s + mv.a) {
         const tip = fig.joints.weaponTip;
         const wp = new THREE.Vector3();
         tip.getWorldPosition(wp);
         const ang = mv.kind === 'heavy' ? -0.6 + (sf.moveFrame - mv.s) * 0.35 : 0.4;
-        this.particles.showArc(wp.x, wp.y, 0.3, sf.id === f0.id ? FIGHTERS[f0.id].color : FIGHTERS[f1.id].color, ang, 0.5);
+        const arcOp = mv.kind === 'super' ? 0.6 : mv.kind === 'light' ? 0.32 : 0.5;
+        this.particles.showArc(wp.x, wp.y, 0.3, disp[i].color, ang, arcOp);
       }
       // Weapon trail ribbon: follows the REAL tip path through the swing.
       // v2.1 (defect 2): the old strike-frame extrapolation sample (tip
@@ -243,14 +557,18 @@ export class GameRenderer {
       // is REMOVED — it stretched the strip into a giant solid wedge. The
       // 1-frame smear is the weapon model's own strike-frame stretch in
       // fighters.js (scale 1.3 on moveFrame === move.s), nothing else.
-      if (sf.state === 'attack' && mv && sf.moveFrame >= mv.s - 2 && sf.moveFrame <= mv.s + mv.a + Math.ceil(mv.r * 0.4)) {
+      // v3 whoosh discipline (merged in v5): ribbons push only during the
+      // swing — last 2 startup frames + active frames; the old window
+      // trailed ~40% into recovery. Lifetime math (0.22 s, span/path caps
+      // in TrailRibbon) is unchanged.
+      if (sf.state === 'attack' && mv && sf.moveFrame >= mv.s - 2 && sf.moveFrame < mv.s + mv.a) {
         const wp = new THREE.Vector3(); fig.joints.weaponTip.getWorldPosition(wp);
         const bp = new THREE.Vector3(); fig.joints.weapon.getWorldPosition(bp);
-        this.trails[i].push(wp, bp, FIGHTERS[sf.id].color);
+        this.trails[i].push(wp, bp, disp[i].color);
       }
       // Super startup: silhouette afterimages as the attacker gathers.
       if (sf.state === 'attack' && mv && mv.kind === 'super' && (sf.moveFrame === 2 || sf.moveFrame === 6 || sf.moveFrame === 10)) {
-        this.spawnGhost(fig, FIGHTERS[sf.id].color, 0.3);
+        this.spawnGhost(fig, disp[i].color, 0.3);
       }
       // Ground dust: dash skids + BRASA's heavy steps.
       if (sf.state === 'dash' && sf.stateT % 4 === 0) this.particles.dust(fig.group.position.x, 0.05, 0, 4);
@@ -273,10 +591,18 @@ export class GameRenderer {
       camZ = Math.max(4.9, halfW / 0.647); // frame half-width = camZ * tan(20deg) * 16/9
       lookY = 1.0;
     }
-    const trauma = match.trauma || 0;
+    // Trauma: sim value + render boost (v3, merged in v5), amplitude =
+    // trauma^2 (light hits barely move the camera, heavy ones punch). The
+    // boost decays in real time (sync dt), never resets upward except by
+    // events, caps at 1, and snaps to exactly 0 at rest.
+    if (this.traumaBoost > 0) {
+      this.traumaBoost *= Math.exp(-3.0 * dt);
+      if (this.traumaBoost < 0.004) this.traumaBoost = 0;
+    }
+    const trauma = Math.min(1, (match.trauma || 0) + this.traumaBoost);
     const sh = trauma * trauma;
-    const shX = Math.sin(this.time * 91.7) * sh * 0.14;
-    const shY = Math.cos(this.time * 113.3) * sh * 0.1;
+    const shX = Math.sin(this.time * 91.7) * sh * 0.17;
+    const shY = Math.cos(this.time * 113.3) * sh * 0.12;
     // Super startup: slow push-in while the attacker gathers (focus rush).
     if (sfs.some((sf) => sf.state === 'attack' && sf.moveKey === 'super')) camZ *= 0.94;
     // Round end: gentle push-in as the loser falls.
@@ -299,21 +625,26 @@ export class GameRenderer {
     }
     // Consume sim events.
     for (const ev of match.events || []) this.handleEvent(ev, match, figs);
-    // ORIN projectiles from the sim (invisible in v1): glowing spinning shards.
+    // ORIN-discipline projectiles from the sim (invisible in v1): glowing
+    // spinning shards, tinted to the casting duelist in v4.
     const projs = match.projectiles || [];
     this.projMeshes.forEach((m, i) => {
       const p = projs[i];
       if (!p) { m.visible = false; return; }
       m.visible = true;
+      const ownerDisp = p.owner !== undefined ? slotDisplay(match, p.owner) : null;
+      const col = new THREE.Color(ownerDisp ? ownerDisp.color : FIGHTERS.orin.color);
+      m.material.emissive.copy(col);
       m.position.set(px(p.x), px(p.y), 0.25);
       m.rotation.y += dt * 9; m.rotation.x += dt * 5;
       if (this.frameNo % 3 === 0) {
-        this.particles.spawn({ x: m.position.x, y: m.position.y, z: 0.25, vx: 0, vy: 0, vz: 0, life: 0.22, size0: 0.12, size1: 0.01, r: 0.85, g: 0.75, b: 1, drag: 0, grav: 0 });
+        this.particles.spawn({ x: m.position.x, y: m.position.y, z: 0.25, vx: 0, vy: 0, vz: 0, life: 0.22, size0: 0.12, size1: 0.01, r: col.r, g: col.g, b: col.b, drag: 0, grav: 0 });
       }
     });
     this.stars.update(dt);
     for (const t of this.trails) t.update(dt);
     this.updateGhosts(dt);
+    updateStage(this.stageInner, this.time, dt);
     updateAmbient(this.ambient, dt, this.time);
     this.particles.update(dt);
     this.updateDmgNumbers(dt);
@@ -363,33 +694,73 @@ export class GameRenderer {
 
   handleEvent(ev, match, figs) {
     const f = (i) => match.fighters[i];
-    const col = (i) => FIGHTERS[f(i).id].color;
+    const col = (i) => slotDisplay(match, i).color;
     const at = (i, dx = 0) => ({ x: px(f(i).x + (f(i).facing * 55 + dx)), y: 1.35 + px(f(i).y), z: 0.3 });
     switch (ev.type) {
       case 'hit': {
-        const p = at(ev.fighter, 0);
-        const n = ev.kind === 'heavy' ? 14 : ev.kind === 'special' ? 12 : ev.kind === 'super' ? 20 : 8;
-        this.particles.burst(p.x, p.y, p.z, col(ev.attacker), n, ev.kind === 'super' ? 1.6 : 1);
-        if (ev.kind === 'heavy' || ev.kind === 'special' || ev.kind === 'super') {
-          this.particles.ring(p.x, p.y, p.z, col(ev.attacker), ev.kind === 'super' ? 2.2 : 1.4);
+        // ONE contact point drives everything (collision pass): the
+        // clamped surface point from this frame's pose pass — burst,
+        // ring, star and damage number all spawn exactly there, on the
+        // defender's body surface.
+        const p = this.contactPoint(ev, match, figs);
+        // v3 hit-feel grading (merged in v5): debris flies along the hit
+        // direction (away from the attacker); counts graded into the top
+        // band for heavy/super; star and ring scale/life graded by class.
+        // The ORIGIN is unchanged — v4's clamped contact point drives all
+        // of it, never the unclamped weapon tip.
+        const dirX = f(ev.fighter).x >= f(ev.attacker).x ? 1 : -1;
+        const n = ev.kind === 'heavy' ? 20 : ev.kind === 'special' ? 16 : ev.kind === 'super' ? 28 : 8;
+        this.particles.burst(p.x, p.y, p.z, col(ev.attacker), n, ev.kind === 'super' ? 1.6 : 1, dirX);
+        if (ev.kind === 'heavy') this.particles.ring(p.x, p.y, p.z, col(ev.attacker), 1.6, 0.2);
+        if (ev.kind === 'special') this.particles.ring(p.x, p.y, p.z, col(ev.attacker), 1.4);
+        if (ev.kind === 'super') this.particles.ring(p.x, p.y, p.z, col(ev.attacker), 2.4, 0.26);
+        // Kiln Maul's framedata carries groundCrack — the floor answers:
+        // shockwave on the floor plane + dust + a small camera nudge.
+        if ((MOVE_BY_NAME[ev.move] || {}).groundCrack) {
+          this.particles.flatRing(px(f(ev.fighter).x), 0.1, col(ev.attacker), 1.7, 0.3);
+          this.particles.dust(px(f(ev.fighter).x), 0.05, 0.1, 10);
+          this.traumaBoost = Math.min(1, this.traumaBoost + 0.15);
         }
         // v2: impact star flash + per-kind recoil data for the pose layer.
         this.stars.spawn(p.x, p.y, 0.35, ev.kind === 'light' ? '#FFFFFF' : col(ev.attacker),
-          ev.kind === 'super' ? 1.5 : ev.kind === 'heavy' ? 1.0 : ev.kind === 'special' ? 0.9 : 0.6);
+          ev.kind === 'super' ? 1.6 : ev.kind === 'heavy' ? 1.15 : ev.kind === 'special' ? 1.0 : 0.65,
+          ev.kind === 'light' ? 0.11 : 0.14);
         const defFx = this.fx[ev.fighter];
         if (defFx) {
           defFx.recoilAmp = ev.kind === 'super' ? 1.15 : ev.kind === 'heavy' ? 0.9 : ev.kind === 'special' ? 0.85 : 0.6;
+          defFx.hitBand = p.band; // the flinch answers in the band that was hit
+          defFx.hitKind = ev.kind;
           const mvHit = MOVE_BY_NAME[ev.move];
           if (mvHit && mvHit.launch) { defFx.launched = true; defFx.launchT = 0; }
         }
+        const atkFx = this.fx[ev.attacker];
+        if (atkFx) atkFx.contactT = 0; // attacker's rebound/absorb clock starts
         this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.3, text: String(ev.damage), life: 0.7, color: ev.counter ? '#FFD76B' : '#FFFFFF' });
         if (ev.counter) this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.75, text: 'COUNTER', life: 0.7, color: '#FFD76B' });
         break;
       }
       case 'block': {
-        const p = at(ev.fighter, 0);
-        this.particles.burst(p.x, p.y, p.z, col(ev.fighter), 10, 0.7);
-        this.stars.spawn(p.x, p.y, 0.35, col(ev.fighter), 0.55);
+        // Guard collision reads as its own physical event: the strike
+        // lands on the interposed guard at the same clamped contact
+        // point — pale steel spark (not body colour), a tight ring, and
+        // the braced defender takes a render half-step back.
+        const p = this.contactPoint(ev, match, figs);
+        // v3 (merged in v5): blocked debris also flies along the hit
+        // direction; a blocked heavy/special/super still carries weight —
+        // its ring grows to 1.0/0.16 (lights keep the tight guard ring).
+        const dirX = f(ev.fighter).x >= f(ev.attacker).x ? 1 : -1;
+        this.particles.burst(p.x, p.y, p.z, col(ev.fighter), 10, 0.7, dirX);
+        const bKind = (MOVE_BY_NAME[ev.move] || {}).kind;
+        if (bKind === 'heavy' || bKind === 'special' || bKind === 'super') {
+          this.particles.ring(p.x, p.y, p.z, col(ev.fighter), 1.0, 0.16);
+        } else {
+          this.particles.ring(p.x, p.y, p.z, col(ev.fighter), 0.8);
+        }
+        this.stars.spawn(p.x, p.y, 0.35, '#EAF6FF', 0.7);
+        const defFx = this.fx[ev.fighter];
+        if (defFx) defFx.pushOff = (Math.sign(match.fighters[ev.fighter].x - match.fighters[ev.attacker].x) || 1) * 0.12;
+        const atkFx = this.fx[ev.attacker];
+        if (atkFx) atkFx.contactT = 0; // the weapon rebounds off the guard too
         this.dmgNumbers.push({ wx: p.x, wy: p.y + 0.3, text: 'BLOCK', life: 0.6, color: '#BFE8FF' });
         break;
       }
@@ -412,10 +783,17 @@ export class GameRenderer {
           const wIdx = ev.winner ?? (match.fighters[0].state === 'ko' ? 1 : 0);
           const lIdx = 1 - wIdx;
           const p = at(lIdx, 0);
-          this.particles.burst(p.x, Math.max(0.35, p.y), p.z, col(wIdx), 24, 1.6);
-          this.particles.ring(p.x, 0.5, p.z, col(wIdx), 2.2);
+          // v3 (merged in v5): the KO blow always lands at the top tier,
+          // whatever move class killed — the sim grants trauma only by the
+          // killing move's kind, so a light that finished a round used to
+          // land with zero shake.
+          this.traumaBoost = 0.9;
+          const dirX = f(lIdx).x >= f(wIdx).x ? 1 : -1;
+          this.particles.burst(p.x, Math.max(0.35, p.y), p.z, col(wIdx), 32, 1.6, dirX);
+          this.particles.burst(p.x, Math.max(0.35, p.y), p.z, col(wIdx), 14, 0.8, -dirX); // counter-spray
+          this.particles.ring(p.x, 0.5, p.z, col(wIdx), 2.6, 0.3);
           this.particles.dust(p.x, 0.05, p.z, 16);
-          this.stars.spawn(p.x, Math.max(0.5, p.y), 0.35, col(wIdx), 1.7);
+          this.stars.spawn(p.x, Math.max(0.5, p.y), 0.35, col(wIdx), 1.9, 0.16);
         }
         break;
       case 'fight':
@@ -434,6 +812,9 @@ export class GameRenderer {
       case 'land': {
         const p = at(ev.fighter, 0);
         this.particles.dust(p.x, 0.05, 0, 8);
+        // v3 (merged in v5): a small floor ring punctuates the landing
+        // compression.
+        this.particles.flatRing(p.x, 0.1, 0xCBB99B, 0.75, 0.22);
         if (this.fx[ev.fighter]) this.fx[ev.fighter].landT = 0;
         break;
       }
@@ -443,8 +824,13 @@ export class GameRenderer {
       }
       case 'throw': {
         const p = at(ev.fighter, 40);
-        this.particles.burst(p.x, p.y, p.z, col(ev.fighter), 14, 1.2);
-        this.particles.ring(p.x, p.y, p.z, col(ev.fighter), 1.6);
+        // v3 (merged in v5): directional debris + impact star + a mid-tier
+        // camera nudge — throws carried zero shake before.
+        const dirX = f(1 - ev.fighter).x >= f(ev.fighter).x ? 1 : -1;
+        this.particles.burst(p.x, p.y, p.z, col(ev.fighter), 18, 1.2, dirX);
+        this.particles.ring(p.x, p.y, p.z, col(ev.fighter), 1.6, 0.2);
+        this.stars.spawn(p.x, p.y, 0.35, col(ev.fighter), 1.1, 0.13);
+        this.traumaBoost = Math.min(1, this.traumaBoost + 0.35);
         // v2: the thrown defender arcs through the air instead of popping
         // 120px sideways in one frame (the sim teleports; the render eases).
         const defFx = this.fx[1 - ev.fighter];
@@ -458,6 +844,8 @@ export class GameRenderer {
       case 'armor': {
         const p = at(ev.fighter, 0);
         this.particles.burst(p.x, p.y, p.z, '#FFFFFF', 6, 0.6);
+        const atkFx = this.fx[1 - ev.fighter];
+        if (atkFx) atkFx.contactT = 0; // absorbed hits still rebound the weapon
         break;
       }
       default: break;
@@ -474,25 +862,32 @@ export class GameRenderer {
     return { x: (v.x * 0.5 + 0.5) * W, y: (-v.y * 0.5 + 0.5) * H };
   }
 
-  // ---- Select screen: 4 fighters posed in a row, wide camera. ----
-  renderSelect(cursors, stageId, time) {
+  // ---- Select screen (v4): a 24-slot grid (breadth) + one large live
+  // preview per player (presence) — the Tekken layout. Only the two
+  // highlighted duelists are ever live models; the grid is HUD. ----
+  renderSelect(sel, stageId, time) {
     this.time = time;
     if (stageId !== this.stageId) this.buildWorld(stageId);
-    const xs = [-2.0, -0.7, 0.7, 2.0];
-    Object.keys(FIGHTERS).forEach((id, i) => {
-      const fig = this.fighters.find((f) => f.def.id === id);
-      fig.group.position.set(xs[i], 0, 0);
-      fig.group.rotation.set(0, 0, 0);
-      const fake = { state: 'idle', stateT: 0, moveKey: null, moveFrame: 0, y: 0, guarding: false, armor: false };
-      applyPose(fig, fake, null, time + i * 1.3);
-      fig.group.visible = true;
-    });
-    this.camera.position.set(0, 1.6, 7.2);
-    this.camera.lookAt(0, 1.15, 0);
+    this.hideAllFigs();
+    const c1 = ROSTER[sel.p1], c2 = ROSTER[sel.p2];
+    const fake = { state: 'idle', stateT: 0, moveKey: null, moveFrame: 0, y: 0, guarding: false, armor: false, facing: 1 };
+    const f1 = this.figFor(c1.id, false);
+    f1.group.position.set(-1.45, 0, 0);
+    f1.group.rotation.set(0, 0, 0);
+    applyPose(f1, fake, null, time);
+    f1.group.visible = true;
+    const f2 = this.figFor(c2.id, c1.id === c2.id);
+    f2.group.position.set(1.45, 0, 0);
+    f2.group.rotation.set(0, Math.PI, 0);
+    applyPose(f2, fake, null, time + 1.3);
+    f2.group.visible = true;
+    this.camera.position.set(0, 1.5, 5.4);
+    this.camera.lookAt(0, 1.0, 0);
+    updateStage(this.stageInner, time, 1 / 60);
     updateAmbient(this.ambient, 1 / 60, time);
     this.particles.update(1 / 60);
     this.post.render(this.scene, this.camera, time, 0, 0xffffff);
-    this.drawSelectHUD(cursors, stageId);
+    this.drawSelectHUD(sel, stageId);
   }
 
   // ---- HUD (2D canvas) ----
@@ -535,7 +930,7 @@ export class GameRenderer {
     const c = this.hctx;
     c.clearRect(0, 0, W, H);
     const [a, b] = match.fighters;
-    const da = FIGHTERS[a.id], db = FIGHTERS[b.id];
+    const da = slotDisplay(match, 0), db = slotDisplay(match, 1);
     // Names.
     this.text(da.name, 46, 20, '900 26px Arial', da.color, '#14161F', 'left');
     this.text(db.name, W - 46, 20, '900 26px Arial', db.color, '#14161F', 'right');
@@ -559,8 +954,8 @@ export class GameRenderer {
     // Hit counter + tension gauge (centre bottom).
     const combo = Math.max(a.combo, b.combo);
     if (combo >= 2) {
-      const who = a.combo >= b.combo ? a : b;
-      const col = FIGHTERS[who.id].color;
+      const whoIdx = a.combo >= b.combo ? 0 : 1;
+      const col = slotDisplay(match, whoIdx).color;
       this.panel(W / 2 - 90, 620, 180, 36);
       this.text(`${combo} HITS`, W / 2, 647, '900 24px Arial', col, '#14161F', 'center');
     }
@@ -590,17 +985,15 @@ export class GameRenderer {
     if (match.phase === 'roundEnd') {
       const koIdx = match.fighters.findIndex((f) => f.state === 'ko');
       if (koIdx >= 0) {
-        const w = match.fighters[1 - koIdx];
-        const wd = FIGHTERS[w.id];
-        const l = match.fighters[koIdx];
+        const wd = slotDisplay(match, 1 - koIdx);
+        const ld = slotDisplay(match, koIdx);
         this.panel(W / 2 - 280, 348, 560, 66);
         this.text(`${wd.name} WINS THE ROUND`, W / 2, 388, '900 30px Arial', wd.color, '#14161F', 'center');
-        this.text(`ROUND ${match.round}  —  ${FIGHTERS[l.id].name} IS DOWN`, W / 2, 412, '700 14px Arial', '#C9CDD8', '#14161F', 'center');
+        this.text(`ROUND ${match.round}  —  ${ld.name} IS DOWN`, W / 2, 412, '700 14px Arial', '#C9CDD8', '#14161F', 'center');
       }
     }
     if (match.phase === 'matchEnd' && match.matchWinner >= 0) {
-      const w = match.fighters[match.matchWinner];
-      const wd = FIGHTERS[w.id];
+      const wd = slotDisplay(match, match.matchWinner);
       this.panel(W / 2 - 330, 210, 660, 150);
       this.text(`${wd.name} WINS`, W / 2, 268, '900 56px Arial', wd.color, '#14161F', 'center');
       this.text(`"${wd.line}"`, W / 2, 306, 'italic 700 20px Arial', '#F2EDE3', '#14161F', 'center');
@@ -643,44 +1036,67 @@ export class GameRenderer {
     if (frac >= 1) this.text('SUPER READY', x + w, y - 10, '900 13px Arial', color, '#14161F', 'right');
   }
 
-  drawSelectHUD(cursors, stageId) {
+  drawSelectHUD(sel, stageId) {
     const c = this.hctx;
     c.clearRect(0, 0, W, H);
     // Title logotype (composed poster, never a plain menu over an empty scene).
-    this.text('LUMEN CLASH', W / 2, 74, '900 64px Arial', '#F2EDE3', '#14161F', 'center');
-    this.text('4 LAMPWRIGHT FIGHTERS  ·  24 ATTACKS  ·  3 STAGES  ·  3-TIER AI LADDER', W / 2, 104, '700 16px Arial', '#FFD76B', '#14161F', 'center');
-    // Fighter cards: name, style, HP, speed — countable breadth.
-    const xs = [160, 480, 800, 1120];
-    Object.keys(FIGHTERS).forEach((id, i) => {
-      const d = FIGHTERS[id];
-      const sel = cursors.includes(i);
-      this.panel(xs[i] - 130, 480, 260, 120, sel ? 0.95 : 0.8);
-      if (sel) { c.strokeStyle = d.color; c.lineWidth = 3; c.strokeRect(xs[i] - 130, 480, 260, 120); }
-      this.text(d.name, xs[i], 512, '900 26px Arial', d.color, '#14161F', 'center');
-      this.text(d.title.toUpperCase(), xs[i], 536, '700 13px Arial', '#C9CDD8', '#14161F', 'center');
-      this.text(`${d.archetype.toUpperCase()}   HP ${d.hp}`, xs[i], 562, '700 14px Arial', '#F2EDE3', '#14161F', 'center');
-      this.text(cursors[0] === i ? 'P1 ◀' : cursors[1] === i ? '▶ P2' : '', xs[i], 588, '900 15px Arial', d.color, '#14161F', 'center');
+    this.text('LUMEN CLASH', W / 2, 62, '900 54px Arial', '#F2EDE3', '#14161F', 'center');
+    this.text('24 DUELISTS  ·  4 DISCIPLINES  ·  3 STAGES  ·  3-TIER AI LADDER', W / 2, 90, '700 15px Arial', '#FFD76B', '#14161F', 'center');
+    // Preview info panels: who is highlighted, their discipline, and the
+    // discipline's SKILLS, labelled — special and super by name under
+    // their own tags (the moves belong to the discipline; the panel
+    // says so), with the four normals beneath.
+    const info = (idx, x, tag, align) => {
+      const ch = ROSTER[idx];
+      const d = FIGHTERS[ch.discipline];
+      this.panel(x, 112, 322, 178, 0.82);
+      const tx = align === 'left' ? x + 16 : x + 306;
+      this.text(`${tag} — ${ch.name}`, tx, 142, '900 23px Arial', ch.color, '#14161F', align);
+      this.text(ch.title.toUpperCase(), tx, 164, '700 13px Arial', '#C9CDD8', '#14161F', align);
+      this.text(DISCIPLINE_LABEL[ch.discipline], tx, 186, '700 11px Arial', d.color, '#14161F', align);
+      const mv = d.moves; // [light, heavy, crouch, air, special, super]
+      const skill = (label, name, y, nameColor) => {
+        if (align === 'left') {
+          this.text(label, x + 16, y, '900 11px Arial', '#8A90A2', '#14161F', 'left');
+          this.text(name.toUpperCase(), x + 82, y, '900 12px Arial', nameColor, '#14161F', 'left');
+        } else {
+          this.text(label, x + 306, y, '900 11px Arial', '#8A90A2', '#14161F', 'right');
+          this.text(name.toUpperCase(), x + 240, y, '900 12px Arial', nameColor, '#14161F', 'right');
+        }
+      };
+      skill('SPECIAL', mv[4], 210, d.color);
+      skill('SUPER', mv[5], 230, '#FFD76B');
+      [mv[0], mv[1], mv[2], mv[3]].forEach((m, i) => {
+        if (align === 'left') {
+          this.text(m.toUpperCase(), x + 16 + (i % 2) * 158, 254 + Math.floor(i / 2) * 18, '700 11px Arial', '#F2EDE3', '#14161F', 'left');
+        } else {
+          this.text(m.toUpperCase(), x + 306 - (1 - (i % 2)) * 158, 254 + Math.floor(i / 2) * 18, '700 11px Arial', '#F2EDE3', '#14161F', 'right');
+        }
+      });
+    };
+    info(sel.p1, 30, 'P1', 'left');
+    info(sel.p2, W - 352, 'P2', 'right');
+    // The 24-slot grid: one row per discipline, six duelists per row.
+    const gx = 150, gy = 448, cw = 178, chh = 50, gap = 6;
+    const rows = ['brasa', 'vesk', 'orin', 'tallow'];
+    rows.forEach((disc, r) => {
+      const y = gy + r * (chh + gap);
+      const d = FIGHTERS[disc];
+      this.text(d.name, 138, y + 31, '900 17px Arial', d.color, '#14161F', 'right');
+      for (let colI = 0; colI < 6; colI++) {
+        const idx = r * 6 + colI;
+        const ch = ROSTER[idx];
+        const x = gx + colI * (cw + gap);
+        this.panel(x, y, cw, chh, 0.85);
+        c.fillStyle = d.color; c.fillRect(x, y, cw, 4);
+        this.text(ch.name, x + cw / 2, y + 30, '900 15px Arial', '#F2EDE3', '#14161F', 'center');
+        this.text(`No. ${String(ch.num).padStart(2, '0')}`, x + cw / 2, y + 45, '700 10px Arial', '#8A90A2', '#14161F', 'center');
+        if (sel.p1 === idx) { c.strokeStyle = '#FFD76B'; c.lineWidth = 3; c.strokeRect(x - 2, y - 2, cw + 4, chh + 4); this.text('P1', x + 8, y + 18, '900 13px Arial', '#FFD76B', '#14161F', 'left'); }
+        if (sel.p2 === idx) { c.strokeStyle = '#39D5E8'; c.lineWidth = 3; c.strokeRect(x + 2, y + 2, cw - 4, chh - 4); this.text('P2', x + cw - 8, y + 18, '900 13px Arial', '#39D5E8', '#14161F', 'right'); }
+      }
     });
-    // Selected fighter's 6-move list (left panel).
-    const sel = FIGHTERS[Object.keys(FIGHTERS)[cursors[0]]];
-    this.panel(40, 140, 300, 250, 0.75);
-    this.text(`${sel.name} — MOVE LIST`, 60, 172, '900 18px Arial', sel.color, '#14161F', 'left');
-    sel.moves.forEach((m, i) => {
-      this.text(m, 60, 202 + i * 28, '700 16px Arial', '#F2EDE3', '#14161F', 'left');
-    });
-    // Stage thumbnails (right panel).
-    this.panel(W - 340, 140, 300, 250, 0.75);
-    this.text('STAGE — ' + STAGES[stageId].name, W - 320, 172, '700 15px Arial', '#F2EDE3', '#14161F', 'left');
-    ['promenade', 'foundry', 'rooftops'].forEach((sid, i) => {
-      const y = 196 + i * 56;
-      c.fillStyle = sid === stageId ? STAGES[sid].grade.horizon : '#222634';
-      c.fillRect(W - 340, y, 280, 44);
-      c.strokeStyle = '#3A4156'; c.strokeRect(W - 340, y, 280, 44);
-      this.text(STAGES[sid].name, W - 328, y + 29, '700 15px Arial', '#F2EDE3', '#14161F', 'left');
-    });
-    // Controls strip (both keyboard sides).
-    this.text('P1: A/D MOVE · W JUMP · S CROUCH · F LIGHT · G HEAVY · H SPECIAL · T SUPER · V THROW', W / 2, 640, '700 14px Arial', '#F2EDE3', '#14161F', 'center');
-    this.text('P2: ARROWS · NUMPAD 1/2/3 LIGHT/HEAVY/SPECIAL · NUMPAD 0 SUPER · NUMPAD ENTER THROW', W / 2, 664, '700 14px Arial', '#F2EDE3', '#14161F', 'center');
-    this.text('ENTER — FIGHT    1/2/3 — AI TIER (TRIAL)    ARROWS — CHANGE FIGHTER / STAGE', W / 2, 692, '700 13px Arial', '#C9CDD8', '#14161F', 'center');
+    // Controls strip + stage readout.
+    this.text(`STAGE — ${STAGES[stageId].name}`, W / 2, 690, '700 14px Arial', '#F2EDE3', '#14161F', 'center');
+    this.text('P1: A/D + W/S — CHOOSE    P2: ARROWS — CHOOSE    Z/X — STAGE    ENTER — FIGHT    T — AI LADDER', W / 2, 710, '700 12px Arial', '#C9CDD8', '#14161F', 'center');
   }
 }

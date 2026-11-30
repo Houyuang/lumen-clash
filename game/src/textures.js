@@ -305,6 +305,25 @@ export function rainTexture() {
   return t;
 }
 
+// v3: soft elongated cloud sprite (512x128) — overlapping radial blobs with
+// transparent edges, for the Rooftops drifting cloud bands.
+export function cloudTexture() {
+  const w = 512, h = 128, c = canvas(w, h), ctx = c.getContext('2d');
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  for (let i = 0; i < 30; i++) {
+    const x = 40 + rnd() * (w - 80), y = 44 + rnd() * 40, r = 22 + rnd() * 38;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, 'rgba(255,255,255,0.16)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
 // Soft round particle sprite.
 export function dotTexture() {
   const w = 64, h = 64, c = canvas(w, h), ctx = c.getContext('2d');

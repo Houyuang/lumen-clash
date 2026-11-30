@@ -1,368 +1,181 @@
 // LUMEN CLASH — fighters.js
-// Procedural low-poly humanoid builders (Addendum 3: one named builder per
-// character, composed from primitives with painted materials — never a generic
-// capsule). Silhouette parts per LOOK-LOCK.md.
+// v4 (2026-11-30): the roster build. The four lampwright models are
+// replaced by the 24 gallery duelists (gallery-factory.js + gallery-
+// recipes.js, ported from the character gallery with its articulated
+// hand/grip system and procedural surface library). Each duelist fights
+// under one of the four frozen disciplines; the POSE ENGINE below is the
+// v2.1 engine unchanged in grammar — KOF key poses, signature idles,
+// hit reactions — now keyed by DISCIPLINE (f.def.discipline) instead of
+// by model, so all 24 duelists share the shared skeleton's animation.
 //
-// v2 (2026-11-30): model + pose overhaul.
-// MODELS: lathe-profile torsos instead of stacked boxes (playbook §4.2/§4.3 —
-// silhouette from a profile, detail in colour), sphere joints at shoulder /
-// elbow / hip / knee so limbs stop reading as sticks (playbook §4.1), per-part
-// materials (steel != cloth != wax != armour at a glance), TALLOW's whip and
-// VESK's sash rebuilt as jointed chains so the pose layer can lag them.
-// POSE: KOF grammar (see ANIMATION.md) — every attack is key-pose driven:
-// one coiled anticipation key, one EXTREME strike key reached in 2–4 frames
-// and HELD, one follow-through key overshooting the strike line, then a slow
-// recovery. Few in-betweens, hard snaps; the punch comes from held keys.
+// Model-side contract kept from v2.1 (the motion review's four fixes):
+//  * FACING LOCK: gallery models face local +Z; the inner group yaws
+//    +pi/2 so the front maps onto the sim's facing direction, and the
+//    pose stack mirrors on side swap via the root flip in render.js.
+//  * Weapons hang along hand-local -Y (the forearm's continuation, the
+//    one mount v2.1 proved correct) and ride a weapon group at the hand
+//    origin, so wpnRX/wpnRZ and the 1-frame strike stretch act on them
+//    exactly as on the lampwright mounts.
+//  * weaponTip sits on the weapon's true point, at the alignment scale
+//    from roster.js, so trails/arcs track the real tip path.
 import * as THREE from 'three';
-import { FIGHTERS, MATERIALS } from './config.js';
-import { clothTexture, steelTexture, waxTexture, armourTexture, glowTexture } from './textures.js';
+import { RECIPES } from './gallery-recipes.js';
+import { ROSTER_BY_ID, IDLE_PARAMS } from './roster.js';
+import { MOVES } from './framedata.js';
+import { glowTexture } from './textures.js';
 
-// Painter per material identity (G3 fix): steel != cloth != wax != armour.
-const KIND = new Map([
-  [MATERIALS.brasaArmor, 'armour'],
-  [MATERIALS.veskSteel, 'steel'],
-  [MATERIALS.orinRobe, 'cloth'],
-  [MATERIALS.tallowWax, 'wax'],
-]);
-const TEX = {};
-function mat(entry, opts = {}) {
-  const kind = KIND.get(entry) || 'cloth';
-  const key = kind + entry.base + entry.rough + entry.metal;
-  if (!TEX[key]) {
-    if (kind === 'steel') TEX[key] = steelTexture(entry.base, entry.shade, entry.light);
-    else if (kind === 'wax') TEX[key] = waxTexture(entry.base, entry.shade);
-    else if (kind === 'armour') TEX[key] = armourTexture(entry.base, entry.shade, entry.light);
-    else TEX[key] = clothTexture(entry.base, entry.shade);
-  }
-  return new THREE.MeshStandardMaterial({
-    map: TEX[key], color: 0xffffff, roughness: entry.rough, metalness: entry.metal,
-    emissive: opts.emissive || 0x000000, emissiveIntensity: opts.emissiveIntensity || 0,
-    transparent: !!opts.transparent, opacity: opts.opacity ?? 1,
-  });
+// Approximate body capsule radius (world units) for a built duelist —
+// the contact/clipping layer in render.js and the pose sweep share it.
+// Derived from the gallery rig's bulk so wide duelists (the BRASA row)
+// claim more space than slim ones (VESK row).
+export function capsuleRadius(fig) {
+  return Math.max(0.26, Math.min(0.46, 0.26 * fig.def.width + 0.08));
 }
-function box(w, h, d, material) {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
-  m.castShadow = true; m.receiveShadow = true;
-  return m;
-}
-function cyl(rt, rb, h, material, seg = 10) {
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), material);
-  m.castShadow = true; m.receiveShadow = true;
-  return m;
-}
-function ball(r, material) {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 10, 8), material);
-  m.castShadow = true;
-  return m;
-}
-function limb(r0, r1, len, material) {
+// The pose sweep drives one rig through unrelated states back to back;
+// blending between them would pollute the measurements, so it resets
+// the transition state before each case.
+export function resetPoseBlend(f) { f._blend = null; f._lastCat = null; f._lastState = null; f._lastPose = null; }
+
+export function buildFighter(charId, opts = {}) {
+  const entry = ROSTER_BY_ID[charId];
+  const rig = RECIPES[entry.num - 1].build();
   const g = new THREE.Group();
-  const m = cyl(r0, r1, len, material);
-  m.position.y = -len / 2;
-  g.add(m);
-  return g;
-}
-
-// Per-part materials: torso / arms / legs / head read as different substances.
-const PART_MATS = {
-  brasa: { torso: 'brasaArmor', arm: 'brasaArmor', leg: 'brasaArmor', head: 'brasaArmor', pelvis: 'brasaCloth' },
-  vesk: { torso: 'veskSteel', arm: 'veskSteel', leg: 'veskSlate', head: 'veskSteel', pelvis: 'veskSlate' },
-  orin: { torso: 'orinRobe', arm: 'orinRobe', leg: 'orinShadow', head: 'orinRobe', pelvis: 'orinRobe' },
-  tallow: { torso: 'tallowWax', arm: 'tallowWax', leg: 'tallowSoot', head: 'tallowWax', pelvis: 'tallowSoot' },
-};
-// Lathe radius profiles (bottom -> top, fractions of fighter width) — the
-// torso silhouette is a drawn profile, never a box (playbook §4.2).
-const TORSO_PROFILE = {
-  brasa: [0.34, 0.44, 0.50, 0.52, 0.50, 0.44],   // barrel cuirass
-  vesk: [0.24, 0.27, 0.30, 0.30, 0.27, 0.22],    // needle slim
-  orin: [0.36, 0.35, 0.34, 0.33, 0.31, 0.27],    // robe column
-  tallow: [0.40, 0.46, 0.48, 0.46, 0.42, 0.34],  // squat wax bulk
-};
-
-function baseHumanoid(id) {
-  const def = FIGHTERS[id];
-  const s = def.height;
-  const w = def.width;
-  const PM = PART_MATS[id];
-  const mTorso = mat(MATERIALS[PM.torso]);
-  const mArm = mat(MATERIALS[PM.arm]);
-  const mLeg = mat(MATERIALS[PM.leg]);
-  const mHead = mat(MATERIALS[PM.head]);
-  const g = new THREE.Group();
-  const j = {};
   const inner = new THREE.Group();
-  // FACING LOCK (v2.1): the model is authored facing inner +z — chest ridge,
-  // face slit, chest plate and toes on +z; backpack, sash and coil on -z.
-  // The root group flips rotation.y by pi for facing -1, so inner +z must
-  // map onto the facing direction (+x at facing +1): rotation.y = +pi/2.
-  // This was -pi/2, which pointed the chest, the raised weapon arm and
-  // every recoil AWAY from the opponent for BOTH facings (defect 4).
   inner.rotation.y = Math.PI / 2;
   g.add(inner);
-  // Hips (root of the pose).
-  j.hips = new THREE.Group(); j.hips.position.y = 0.98 * s; inner.add(j.hips);
-  // Pelvis: rounded cylinder, not a slab.
-  const pelvis = cyl(0.21 * w, 0.18 * w, 0.24, mat(MATERIALS[PM.pelvis]), 12);
-  pelvis.scale.z = 0.78;
-  j.hips.add(pelvis);
-  // Torso: lathed profile shell, elliptical cross-section.
-  j.torso = new THREE.Group(); j.torso.position.y = 0.12; j.hips.add(j.torso);
-  const prof = TORSO_PROFILE[id];
-  const pts = prof.map((r, i) => new THREE.Vector2(Math.max(0.02, r * w * 0.62), (i / (prof.length - 1)) * 0.58 * s));
-  const torso = new THREE.Mesh(new THREE.LatheGeometry(pts, 14), mTorso);
-  torso.scale.z = 0.72;
-  torso.castShadow = true; torso.receiveShadow = true;
-  j.torso.add(torso);
-  j.torsoMesh = torso;
-  // Neck + head (ellipsoid, not a cube).
-  const neck = cyl(0.055, 0.07, 0.12, mHead); neck.position.y = 0.60 * s; j.torso.add(neck);
-  j.head = new THREE.Group(); j.head.position.y = 0.66 * s; j.torso.add(j.head);
-  const head = ball(0.135, mHead);
-  head.scale.set(1, 1.14, 0.94); head.position.y = 0.13;
-  j.head.add(head);
-  // Arms: shoulder pivots sit on the lathe's top radius so they never float.
-  const shX = prof[prof.length - 1] * w * 0.62 + 0.03;
-  function arm(side) {
-    const sh = new THREE.Group();
-    sh.position.set(side * shX, 0.52 * s, 0);
-    j.torso.add(sh);
-    const cap = ball(0.095, mArm); sh.add(cap);
-    const upper = limb(0.082, 0.068, 0.34 * s, mArm);
-    sh.add(upper);
-    const el = new THREE.Group(); el.position.y = -0.34 * s; sh.add(el);
-    const eb = ball(0.066, mArm); el.add(eb);
-    const fore = limb(0.066, 0.052, 0.32 * s, mArm);
-    el.add(fore);
-    const fist = box(0.115, 0.115, 0.115, mArm);
-    fist.position.y = -0.35 * s;
-    el.add(fist);
-    return { sh, el };
+  inner.add(rig.root);
+  // The gallery rig carries its own static blob shadow; the game's blob
+  // (below) owns the jump-shrink and KO-flatten behaviour, so hide it.
+  for (const ch of rig.root.children) {
+    if (ch.isMesh && ch.geometry && ch.geometry.type === 'PlaneGeometry') ch.visible = false;
   }
-  const armR = arm(1), armL = arm(-1);
-  j.shoulderR = armR.sh; j.elbowR = armR.el; j.shoulderL = armL.sh; j.elbowL = armL.el;
-  // Legs.
-  function leg(side) {
-    const hip = new THREE.Group();
-    hip.position.set(side * 0.12 * w, -0.08, 0);
-    j.hips.add(hip);
-    const hb = ball(0.10, mLeg); hip.add(hb);
-    const thigh = limb(0.098, 0.08, 0.44 * s, mLeg);
-    hip.add(thigh);
-    const knee = new THREE.Group(); knee.position.y = -0.44 * s; hip.add(knee);
-    const kb = ball(0.078, mLeg); knee.add(kb);
-    const shin = limb(0.076, 0.056, 0.44 * s, mLeg);
-    knee.add(shin);
-    const foot = new THREE.Group(); foot.position.y = -0.46 * s; knee.add(foot);
-    const fm = box(0.125, 0.07, 0.27, mLeg); fm.position.set(0, -0.015, 0.05); foot.add(fm);
-    const toe = box(0.105, 0.05, 0.1, mLeg); toe.position.set(0, -0.025, 0.2); foot.add(toe);
-    return { hip, knee, foot };
+  // Weapon assembly: the factory leaves exactly two children on the near
+  // hand (joint ball, articulated hand group); everything the recipe
+  // added after that is the weapon. It moves into a group at the hand
+  // origin — rotation pivots at the grip, so the fingers stay seated.
+  const extras = rig.handR.children.slice(2); // snapshot BEFORE adding the group itself
+  const weapon = new THREE.Group();
+  rig.handR.add(weapon);
+  // Plane-correction wrapper (contact pass): the gallery weapons were
+  // authored for a 3/4 showcase view, so in the grip they point
+  // diagonally toward the camera — at contact a thrust's blade crossed
+  // the defender's silhouette a body-depth in FRONT of the chest,
+  // reading as a skewer. At build time (below, once the rig can be
+  // posed) this wrapper is rotated so the blade lies in the fight
+  // plane through the hand, and the alignment scale is compensated so
+  // the in-plane reach is exactly what the roster alignment produced.
+  const wpnAlign = new THREE.Group();
+  weapon.add(wpnAlign);
+  for (const ch of extras) wpnAlign.add(ch);
+  weapon.scale.setScalar(entry.wpnScale);
+  const tipVec = entry.tipVec || [0, -entry.tip, 0];
+  const weaponTip = new THREE.Group();
+  weaponTip.position.set(tipVec[0], tipVec[1], tipVec[2]);
+  wpnAlign.add(weaponTip);
+  // Mirror-match P2 colour-shift: a hue-rotated clone of every material.
+  if (opts.alt) {
+    g.traverse((o) => {
+      if (o.isMesh) {
+        o.material = o.material.clone();
+        if (o.material.color) o.material.color.offsetHSL(0.5, 0, 0.03);
+        if (o.material.emissive) o.material.emissive.offsetHSL(0.5, 0, 0);
+      }
+    });
   }
-  const legR = leg(1), legL = leg(-1);
-  j.hipR = legR.hip; j.kneeR = legR.knee; j.footR = legR.foot;
-  j.hipL = legL.hip; j.kneeL = legL.knee; j.footL = legL.foot;
-  // Weapon mount on the right hand.
-  j.weapon = new THREE.Group();
-  j.weapon.position.set(0, -0.37 * s, 0.02);
-  j.elbowR.add(j.weapon);
-  // Contact shadow blob (G3-tuned).
+  // Representative emissive weapon material for the glow ramp (the
+  // lampwrights ramped their weapon light; here the weapon's own glow
+  // material breathes with super startup / armor instead).
+  let weaponGlow = null, glowBase = 0;
+  weapon.traverse((o) => {
+    if (o.isMesh) {
+      const m = o.material;
+      if (m && m.emissive && (m.emissive.r || m.emissive.g || m.emissive.b)
+        && (m.emissiveIntensity || 0) > glowBase) { weaponGlow = m; glowBase = m.emissiveIntensity; }
+    }
+  });
+  // Fighter-colour point light (weapon glow / rim source), as v2.1.
+  const pl = new THREE.PointLight(new THREE.Color(entry.color), 2.5, 5, 1.6);
+  pl.position.set(0, 1.5, 0.6);
+  g.add(pl);
+  // Contact shadow blob (game-owned; KO logic in applyPose drives it).
   const blob = new THREE.Mesh(
-    new THREE.CircleGeometry(0.55 * w, 24),
+    new THREE.CircleGeometry(0.52 * rig.k * rig.spec.bulk, 24),
     new THREE.MeshBasicMaterial({ map: glowTexture(), color: 0x000000, transparent: true, opacity: 0.55, depthWrite: false }),
   );
   blob.rotation.x = -Math.PI / 2; blob.position.y = 0.02;
   g.add(blob);
-  j.blob = blob;
-  // Fighter-colour point light (weapon glow / rim source), tamed to 2.5.
-  const pl = new THREE.PointLight(new THREE.Color(def.color), 2.5, 5, 1.6);
-  pl.position.set(0, 1.4 * s, 0.6);
-  g.add(pl);
-  j.light = pl;
-  return { group: g, joints: j, def };
-}
-
-// ---- Per-fighter silhouette parts (LOOK-LOCK.md) ----
-function dressBrasa(f) {
-  const { joints: j, def } = f;
-  const armor = mat(MATERIALS.brasaArmor);
-  const cloth = mat(MATERIALS.brasaCloth);
-  const ember = new THREE.MeshStandardMaterial({ color: 0x1a1210, emissive: new THREE.Color(def.color), emissiveIntensity: 2.2, roughness: 0.6 });
-  // Twin ember-rimmed shoulder bells (bigger: the silhouette anchor).
-  for (const side of [1, -1]) {
-    const bell = new THREE.Mesh(new THREE.SphereGeometry(0.235, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), armor);
-    bell.position.set(side * 0.31, 0.55, 0); bell.castShadow = true;
-    j.torso.add(bell);
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.225, 0.02, 6, 16), ember);
-    rim.rotation.x = Math.PI / 2; rim.position.set(side * 0.31, 0.55, 0);
-    j.torso.add(rim);
-  }
-  // Cuirass ridge plate down the chest.
-  const ridge = box(0.09, 0.42, 0.05, armor); ridge.position.set(0, 0.3, 0.21); j.torso.add(ridge);
-  // Tassets (armour skirt) at the hips.
-  for (const side of [1, -1]) {
-    const tas = box(0.17, 0.2, 0.05, cloth);
-    tas.position.set(side * 0.14, -0.06, 0.14); tas.rotation.x = 0.25; tas.rotation.z = side * 0.12;
-    j.hips.add(tas);
-  }
-  // Horned helm + face slit.
-  for (const side of [1, -1]) {
-    const horn = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.24, 6), armor);
-    horn.position.set(side * 0.15, 0.3, 0); horn.rotation.z = side * -0.7; horn.castShadow = true;
-    j.head.add(horn);
-  }
-  const slit = box(0.16, 0.035, 0.02, ember); slit.position.set(0, 0.14, 0.125); j.head.add(slit);
-  // Brazier backpack: furnace cage with live ember glow.
-  const cage = box(0.3, 0.34, 0.14, armor); cage.position.set(0, 0.35, -0.22); j.torso.add(cage);
-  const coal = box(0.22, 0.1, 0.05, ember); coal.position.set(0, 0.42, -0.28); j.torso.add(coal);
-  // KILN MAUL: cast-iron head + ember slit + long haft.
-  // WEAPON MOUNT (v2.1): the contents are built along +Y (up from the fist),
-  // but the pose keys swing the ARM as the striking line — at every strike
-  // key the forearm points at the opponent while weapon +Y resolves
-  // backwards through the body, so the maul head sat up-back while the arm
-  // chopped down-forward. The flip subgroup rides the head on the arm's
-  // continuation (-Y) instead. (TALLOW's whip was already built along -Y.)
-  const wflip = new THREE.Group(); wflip.rotation.x = Math.PI; j.weapon.add(wflip);
-  const haft = cyl(0.045, 0.05, 1.25, cloth); haft.position.y = 0.18; wflip.add(haft);
-  const headBox = box(0.44, 0.34, 0.34, armor); headBox.position.y = 0.85; wflip.add(headBox);
-  const bevel = box(0.38, 0.28, 0.38, armor); bevel.position.y = 0.85; bevel.rotation.y = Math.PI / 4; wflip.add(bevel);
-  const mslit = box(0.45, 0.06, 0.35, ember); mslit.position.y = 0.85; wflip.add(mslit);
-  j.weaponTip = new THREE.Group(); j.weaponTip.position.y = 1.05; wflip.add(j.weaponTip);
-  j.weaponGlow = ember;
-}
-
-function dressVesk(f) {
-  const { joints: j, def } = f;
-  const steel = mat(MATERIALS.veskSteel);
-  const cyan = new THREE.MeshStandardMaterial({ color: 0x0a2028, emissive: new THREE.Color(def.color), emissiveIntensity: 1.8, roughness: 0.3 });
-  // High collar + swept-back crest.
-  const collar = cyl(0.15, 0.19, 0.17, steel); collar.position.y = 0.25; j.head.add(collar);
-  const crest = box(0.04, 0.26, 0.15, cyan); crest.position.set(0, 0.28, -0.09); crest.rotation.x = -0.95; j.head.add(crest);
-  // Slim chest plate (front of the lathe).
-  const plate = box(0.2, 0.34, 0.04, steel); plate.position.set(0, 0.32, 0.115); plate.rotation.x = 0.06; j.torso.add(plate);
-  // Ribbon sash: 3 chained segments hanging off the back hip (pose layer waves them).
-  j.sashSegs = [];
-  let parent = j.hips;
-  let py = 0.02;
-  for (let i = 0; i < 3; i++) {
-    const seg = new THREE.Group();
-    seg.position.set(-0.1, py, -0.17);
-    const m = box(0.09, 0.19, 0.02, new THREE.MeshStandardMaterial({ color: 0x1E7F92, roughness: 0.9 }));
-    m.position.y = -0.09; m.castShadow = true;
-    seg.add(m);
-    parent.add(seg);
-    j.sashSegs.push(seg);
-    parent = seg; py = -0.18;
-  }
-  // LIGHT RAPIER: hair-thin blade + cup guard + cyan edge (longer: one line).
-  // Same v2.1 mount fix as BRASA's maul: blade + tip ride the arm's
-  // continuation (-Y) via the flip subgroup, so a thrust's point actually
-  // travels the forearm's line at the opponent. The cup guard sits at the
-  // fist itself and stays unflipped.
-  const wflip = new THREE.Group(); wflip.rotation.x = Math.PI; j.weapon.add(wflip);
-  const blade = cyl(0.016, 0.027, 1.4, steel); blade.position.y = 0.62; wflip.add(blade);
-  const edge = box(0.013, 1.4, 0.013, cyan); edge.position.y = 0.62; wflip.add(edge);
-  const cup = new THREE.Mesh(new THREE.ConeGeometry(0.09, 0.08, 10, 1, true), steel);
-  cup.position.y = -0.06; cup.rotation.x = Math.PI; j.weapon.add(cup);
-  j.weaponTip = new THREE.Group(); j.weaponTip.position.y = 1.35; wflip.add(j.weaponTip);
-  j.weaponGlow = cyan;
-}
-
-function dressOrin(f) {
-  const { joints: j, def } = f;
-  const robe = mat(MATERIALS.orinRobe);
-  const gold = mat({ base: '#C9A227', shade: '#8A6E1A', light: '#E8CC6B', rough: 0.4, metal: 0.9 });
-  const violet = new THREE.MeshStandardMaterial({ color: 0x2a1e40, emissive: new THREE.Color(def.color), emissiveIntensity: 1.6, roughness: 0.1, metalness: 0.1, transparent: true, opacity: 0.92 });
-  const core = new THREE.MeshStandardMaterial({ color: 0x191024, emissive: new THREE.Color(def.core), emissiveIntensity: 2.4, roughness: 0.2 });
-  // Wide monk sleeves.
-  for (const side of [1, -1]) {
-    const sleeve = cyl(0.11, 0.145, 0.26, robe);
-    sleeve.position.set(side * 0.26, 0.38, 0); j.torso.add(sleeve);
-  }
-  // Gold waist sash.
-  const sash = new THREE.Mesh(new THREE.TorusGeometry(0.235, 0.028, 6, 18), gold);
-  sash.rotation.x = Math.PI / 2; sash.scale.set(1, 0.75, 1); sash.position.y = 0.1; j.torso.add(sash);
-  // Modest robe hem over the pelvis (v2 fix: the first cut flared to the
-  // knees and read as a lampshade skirt in the staged super frame).
-  const hem = cyl(0.26, 0.20, 0.24, robe); hem.position.y = -0.04; j.hips.add(hem);
-  // Headband with violet gem.
-  const band = new THREE.Mesh(new THREE.TorusGeometry(0.145, 0.025, 6, 16), mat(MATERIALS.orinShadow));
-  band.rotation.x = Math.PI / 2; band.position.y = 0.2; j.head.add(band);
-  const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.06), violet);
-  gem.position.set(0, 0.22, 0.13); j.head.add(gem);
-  // THREE PRISM SHARDS orbiting the head — the weapon (bigger + bright cores).
-  j.shards = [];
-  for (let i = 0; i < 3; i++) {
-    const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.145), violet);
-    shard.castShadow = true;
-    const c = new THREE.Mesh(new THREE.OctahedronGeometry(0.07), core);
-    shard.add(c);
-    j.head.add(shard);
-    j.shards.push(shard);
-  }
-  j.weaponTip = new THREE.Group(); j.weaponTip.position.set(0, 0.3, 0); j.head.add(j.weaponTip);
-  j.weaponGlow = violet;
-}
-
-function dressTallow(f) {
-  const { joints: j, def } = f;
-  const wax = mat(MATERIALS.tallowWax);
-  const soot = mat(MATERIALS.tallowSoot);
-  const green = new THREE.MeshStandardMaterial({ color: 0x14200a, emissive: new THREE.Color(def.color), emissiveIntensity: 2.6, roughness: 0.5 });
-  // Wick-candle hat with lit flame tip (flame ref: pose layer sways it late).
-  // v2 fix: first cut stood 0.44 tall and read as a dunce cone; shorter now,
-  // with a bigger flame so the "lit wick" reads at distance.
-  const hat = cyl(0.085, 0.125, 0.32, wax); hat.position.y = 0.37; j.head.add(hat);
-  const flame = new THREE.Mesh(new THREE.ConeGeometry(0.075, 0.21, 8), green);
-  flame.position.y = 0.60; j.head.add(flame);
-  j.flame = flame;
-  // Melted-wax shoulder drips (3 per side) + one belly drip.
-  for (const side of [1, -1]) {
-    for (let i = 0; i < 3; i++) {
-      const drip = cyl(0.035, 0.055, 0.14 + i * 0.05, wax);
-      drip.position.set(side * (0.24 + i * 0.045), 0.48 - i * 0.02, 0.03 * (i - 1)); j.torso.add(drip);
+  const j = {
+    hips: rig.hips, torso: rig.chest, head: rig.head,
+    shoulderR: rig.shR, elbowR: rig.elR, shoulderL: rig.shL, elbowL: rig.elL,
+    hipR: rig.hipR, kneeR: rig.kneeR, footR: rig.footR,
+    hipL: rig.hipL, kneeL: rig.kneeL, footL: rig.footL,
+    handL: rig.handL,
+    weapon, weaponTip, weaponGlow, light: pl, blob,
+  };
+  const def = {
+    id: charId, discipline: entry.discipline, name: entry.name,
+    color: entry.color, core: entry.core, height: rig.k, width: rig.spec.bulk,
+  };
+  const built = { group: g, joints: j, def, hipsBaseY: rig.hips.position.y, wpnScale: entry.wpnScale, glowBase, soleLift: 0 };
+  // Floor calibration (clipping pass, feet-on-floor): the gallery rigs
+  // rest with their soles up to ~0.18 below the group origin (deep guard
+  // stances on longer legs). Pose the guard once, measure the lowest
+  // sole, and store the lift the pose engine adds to the hips — feet
+  // then plant on the floor plane in every stance.
+  {
+    const fake = { state: 'idle', stateT: 0, moveKey: null, moveFrame: 0, y: 0, vy: 0, guarding: false, armor: false, facing: 1, dashDir: 1, stunLeft: 0 };
+    applyPose(built, fake, null, 0.7, {});
+    g.updateMatrixWorld(true);
+    // Weapon plane correction (see wpnAlign above): rotate the
+    // wrapper so the reference-pose tip offset lies in the fight
+    // plane (z-component zero in world space), then compensate the
+    // alignment scale by the in-plane fraction so the presented
+    // reach the roster alignment produced is preserved exactly.
+    // The reference pose is the guard — except for ORIN, whose staffs
+    // sit near-plane at guard but swing camera-ward in the raised-arm
+    // cast; their contact poses are casts, so the cast strike is the
+    // reference. Fists and claws (short tip offsets) keep their seat.
+    if (entry.discipline === 'orin') {
+      const cmv = MOVES.orin.special;
+      applyPose(built, { ...fake, state: 'attack', moveKey: 'special', moveFrame: cmv.s + 1, stateT: cmv.s + 1 }, cmv, 0.7, {});
+      g.updateMatrixWorld(true);
     }
+    {
+      const H = new THREE.Vector3(); weapon.getWorldPosition(H);
+      const T = new THREE.Vector3(); weaponTip.getWorldPosition(T);
+      const d = T.clone().sub(H);
+      const len = d.length();
+      if (len > 0.35 && Math.abs(d.z) > 0.05) {
+        const inPlane = Math.hypot(d.x, d.y);
+        if (inPlane > 0.05) {
+          const target = new THREE.Vector3(d.x / inPlane * len, d.y / inPlane * len, 0);
+          const Rw = new THREE.Quaternion().setFromUnitVectors(d.clone().normalize(), target.normalize());
+          const Qw = new THREE.Quaternion(); weapon.getWorldQuaternion(Qw);
+          wpnAlign.quaternion.copy(Qw.clone().invert().multiply(Rw).multiply(Qw));
+          built.wpnScale = entry.wpnScale * (inPlane / len);
+          weapon.scale.setScalar(built.wpnScale);
+          g.updateMatrixWorld(true);
+        }
+      }
+    }
+    if (entry.discipline === 'orin') {
+      // Restore the guard pose before the floor measurement below.
+      applyPose(built, fake, null, 0.7, {});
+      g.updateMatrixWorld(true);
+    }
+    let minY = Infinity;
+    for (const foot of [rig.footR, rig.footL]) {
+      const box = new THREE.Box3().setFromObject(foot);
+      if (box.min.y < minY) minY = box.min.y;
+    }
+    if (Number.isFinite(minY)) built.soleLift = -minY;
   }
-  const belly = cyl(0.05, 0.075, 0.22, wax); belly.position.set(0.08, 0.12, 0.2); j.torso.add(belly);
-  // Lantern buckle belt.
-  const belt = box(0.46, 0.1, 0.3, soot); belt.position.y = 0.02; j.hips.add(belt);
-  const buckle = box(0.12, 0.12, 0.05, green); buckle.position.set(0, 0.02, 0.16); j.hips.add(buckle);
-  // Candle coil at the hip like a tail (identity piece, stays).
-  const coil = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.045, 8, 16), soot);
-  coil.position.set(-0.2, -0.05, -0.16); coil.rotation.x = 0.4; j.hips.add(coil);
-  // CANDLE WHIP as a jointed chain of 6 segments from the hand — the pose
-  // layer coils / extends / lags it. Local -Y is along each segment.
-  j.whipSegs = [];
-  let parent = j.weapon;
-  let py = -0.04;
-  for (let i = 0; i < 6; i++) {
-    const seg = new THREE.Group();
-    seg.position.set(0, py, 0);
-    const r = 0.034 - i * 0.0035;
-    const m = cyl(r, r * 0.9, 0.19, i % 2 ? wax : soot, 8); // candle-striped, not a black rope
-    m.position.y = -0.095;
-    seg.add(m);
-    parent.add(seg);
-    j.whipSegs.push(seg);
-    parent = seg; py = -0.19;
-  }
-  const tipG = new THREE.Group(); tipG.position.set(0, -0.2, 0); parent.add(tipG);
-  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.052, 8, 8), green);
-  tipG.add(tip);
-  j.weaponTip = tipG;
-  j.weaponGlow = green;
+  return built;
 }
 
-const DRESSERS = { brasa: dressBrasa, vesk: dressVesk, orin: dressOrin, tallow: dressTallow };
-
-export function buildFighter(id) {
-  const f = baseHumanoid(id);
-  DRESSERS[id](f);
-  f.group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
-  return f;
-}
-
-// ================= POSE ENGINE (v2) =================
+// ================= POSE ENGINE (v2, discipline-keyed in v4) =================
 // A pose is a flat dict of joint targets. Every sampler starts from the
-// fighter's GUARD stance and overrides — identity lives in the stance.
+// discipline's GUARD stance and overrides — identity lives in the stance.
 const KEYS = ['hipsY', 'hipsRX', 'hipsRZ', 'torRX', 'torRY', 'torRZ', 'headRX', 'headRY', 'headRZ',
   'shRX', 'shRY', 'shRZ', 'elRX', 'shLX', 'shLY', 'shLZ', 'elLX',
   'hipRX', 'hipRZ', 'kneeRX', 'footRX', 'hipLX', 'hipLZ', 'kneeLX', 'footLX',
@@ -380,8 +193,11 @@ const clamp01 = (v) => Math.max(0, Math.min(1, v));
 const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
 const easeInQuad = (t) => t * t;
 const easeInOut = (t) => t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+// Settle ease: overshoots the target slightly, then eases back — the
+// follow-through a recovery needs so limbs don't stop dead on the stance.
+const easeOutBack = (t, c = 0.9) => 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2);
 
-// Signature stances (KOF rule 5: the stance IS the character).
+// Signature stances (KOF rule 5: the stance IS the discipline).
 const GUARDS = {
   brasa: P({ hipsY: -0.04, torRX: 0.16, torRY: 0.10, headRX: 0.10, shRX: -0.55, shRZ: -0.30, elRX: -1.25, shLX: -0.45, shLZ: 0.42, elLX: -1.35, hipRX: -0.12, hipRZ: 0.24, kneeRX: 0.28, hipLX: 0.06, hipLZ: -0.24, kneeLX: 0.22, wpnRX: 0.45 }),
   vesk: P({ hipsY: -0.02, torRX: 0.02, torRY: -0.38, headRY: 0.30, shRX: -1.25, shRZ: -0.12, elRX: -0.30, shLX: 0.55, shLZ: 0.30, elLX: -0.50, hipRX: -0.35, hipRZ: 0.10, kneeRX: 0.45, hipLX: 0.28, hipLZ: -0.10, kneeLX: 0.08, footLX: -0.5 }),
@@ -405,8 +221,12 @@ const FAMILIES = {
   }),
   overhead: (G) => ({
     anti: over(G, { shRX: -2.65, elRX: -0.55, torRX: -0.20, headRX: -0.12, hipsY: G.hipsY + 0.03, hipRX: -0.15, kneeRX: 0.2, wpnRX: -0.3 }),
-    strike: over(G, { shRX: -0.62, elRX: -0.08, torRX: 0.44, headRX: 0.14, hipsY: G.hipsY - 0.11, hipRX: -0.55, kneeRX: 0.62, hipLX: 0.3, kneeLX: 0.35, wpnRX: 0.35 }),
-    follow: over(G, { shRX: -0.38, elRX: -0.15, torRX: 0.52, hipsY: G.hipsY - 0.14, hipRX: -0.6, kneeRX: 0.7 }),
+    strike: over(G, { shRX: -0.72, elRX: -0.08, torRX: 0.44, headRX: 0.14, hipsY: G.hipsY - 0.09, hipRX: -0.55, kneeRX: 0.62, hipLX: 0.3, kneeLX: 0.35, wpnRX: 0.35 }),
+    // Follow-through corrected by the pose sweep: the old key ended with
+    // the fist at the body's centre line (self-clip) and the hips low
+    // enough to plant the front foot through the floor. The fist now
+    // finishes forward of the torso and the hips stay up.
+    follow: over(G, { shRX: -1.0, elRX: -0.15, torRX: 0.40, hipsY: G.hipsY - 0.06, hipRX: -0.5, kneeRX: 0.7 }),
   }),
   slash: (G) => ({
     anti: over(G, { torRY: G.torRY + 0.52, shRX: -1.05, shRZ: -1.0, elRX: -0.45, torRX: 0.05, headRY: -0.2 }),
@@ -415,8 +235,12 @@ const FAMILIES = {
   }),
   sweep: (G) => ({
     anti: over(G, { hipsY: -0.30, torRX: 0.32, shRX: -0.8, elRX: -0.8, hipRX: -0.5, kneeRX: 0.9, hipLX: -0.4, kneeLX: 0.9 }),
-    strike: over(G, { hipsY: -0.36, torRX: 0.38, torRY: G.torRY - 0.3, shRX: -1.35, elRX: -0.15, hipRX: -1.25, kneeRX: 0.08, hipLX: -0.7, kneeLX: 1.15, wpnRX: 0.2 }),
-    follow: over(G, { hipsY: -0.33, torRX: 0.34, shRX: -1.2, elRX: -0.3, hipRX: -1.1, kneeRX: 0.15, hipLX: -0.65, kneeLX: 1.1 }),
+    // Sweep-sweep correction (pose sweep): hips at -0.36 with a straight
+    // striking leg planted the foot ~0.19 through the floor on gallery
+    // legs. Hips ride higher and the striking knee bends — the sweep
+    // stays low, the foot stays on the plane.
+    strike: over(G, { hipsY: -0.22, torRX: 0.38, torRY: G.torRY - 0.3, shRX: -1.35, elRX: -0.15, hipRX: -0.9, kneeRX: 0.12, hipLX: -0.6, kneeLX: 1.5, wpnRX: 0.2 }),
+    follow: over(G, { hipsY: -0.20, torRX: 0.34, shRX: -1.2, elRX: -0.3, hipRX: -0.82, kneeRX: 0.18, hipLX: -0.58, kneeLX: 1.45 }),
   }),
   charge: (G) => ({
     anti: over(G, { hipsY: -0.13, torRX: 0.34, shRX: -0.75, elRX: -2.0, shLX: -0.7, elLX: -2.0, headRX: 0.18, hipRX: -0.45, kneeRX: 0.6, hipLX: 0.2, kneeLX: 0.4 }),
@@ -462,7 +286,7 @@ function magPose(G, pose, m, keys) {
   return o;
 }
 const MAG_KEYS = ['shRX', 'elRX', 'shLX', 'elLX', 'torRX', 'torRY', 'hipsY', 'hipRX', 'kneeRX', 'hipLX', 'kneeLX', 'wpnRX'];
-const MOVE_FAMILY = {
+export const MOVE_FAMILY = {
   brasa: { light: ['jab', 1.0], heavy: ['overhead', 1.15], crouch: ['sweep', 1.0], air: ['overhead', 1.0], special: ['charge', 1.0], super: ['overhead', 1.4] },
   vesk: { light: ['thrust', 0.9], heavy: ['slash', 1.0], crouch: ['sweep', 0.9], air: ['thrust', 1.1], special: ['lunge', 1.0], super: ['slash', 1.1] },
   orin: { light: ['shardTap', 1.0], heavy: ['cast', 0.9], crouch: ['sweep', 0.85], air: ['cast', 1.0], special: ['cast', 1.0], super: ['cage', 1.0] },
@@ -514,36 +338,54 @@ function sampleAttack(id, moveKey, move, mf, G) {
 const SPRAWL = { shRX: -0.4, shRZ: -1.25, elRX: -0.25, shLX: -0.4, shLZ: 1.25, elLX: -0.25, hipRX: -0.25, hipRZ: 0.42, kneeRX: 0.18, hipLX: 0.3, hipLZ: -0.42, kneeLX: 0.25, headRX: 0.3, torRX: 0.1 };
 const PUSHUP = { hipsY: -0.30, torRX: 0.5, headRX: -0.2, shRX: -0.9, elRX: -0.35, shLX: -0.9, elLX: -0.35, hipRX: -0.75, kneeRX: 1.05, hipLX: -0.65, kneeLX: 1.0 };
 
-function sampleIdle(id, G, time) {
+// Idle life (fluidity pass): the discipline's signature idle, retimed and
+// rescaled per duelist by IDLE_PARAMS (roster.js) — phase, amplitude and
+// rate all differ, so no two duelists breathe alike and nobody stands
+// statue-still. Every branch now carries chest rise (squashY on the torso
+// + a breathing torRX nod) and weapon micro-drift.
+function sampleIdle(id, G, time, v) {
   const p = { ...G };
+  const ph = v ? v[0] : 0, amp = v ? v[1] : 1, rate = v ? v[2] : 1;
+  const t = time * rate + ph;
   if (id === 'brasa') {
-    const b = Math.sin(time * 1.4);
-    p.squashY = 1 + 0.018 * b; p.squashXZ = 1 - 0.008 * b;
-    p.hipsY = G.hipsY + 0.008 * b;
-    p.hipsRZ = Math.sin(time * 0.45) * 0.045;
-    p.shRZ = G.shRZ + Math.sin(time * 0.7) * 0.05;
-    p.wpnRZ = Math.sin(time * 1.4) * 0.045;
-    p.headRY = Math.sin(time * 0.3) * 0.06;
+    const b = Math.sin(t * 1.4);
+    p.squashY = 1 + 0.018 * b * amp; p.squashXZ = 1 - 0.008 * b * amp;
+    p.hipsY = G.hipsY + 0.008 * b * amp;
+    p.torRX = G.torRX + 0.012 * Math.sin(t * 1.4 + 0.4) * amp;
+    p.hipsRZ = Math.sin(t * 0.45) * 0.045 * amp;
+    p.shRZ = G.shRZ + Math.sin(t * 0.7) * 0.05 * amp;
+    p.wpnRZ = Math.sin(t * 1.4) * 0.045 * amp;
+    p.wpnRX = G.wpnRX + Math.sin(t * 0.9 + 1.0) * 0.03 * amp;
+    p.headRY = Math.sin(t * 0.3) * 0.06 * amp;
   } else if (id === 'vesk') {
-    const dip = Math.max(0, Math.sin(time * 3.2));
-    p.hipsY = G.hipsY - 0.02 * dip + 0.006 * Math.sin(time * 6.4);
-    p.kneeRX = G.kneeRX + 0.1 * dip; p.kneeLX = G.kneeLX + 0.05 * dip;
-    p.wpnRX = G.wpnRX + Math.sin(time * 1.8) * 0.06;
-    p.wpnRZ = Math.cos(time * 1.8) * 0.06;
-    p.headRY = G.headRY + Math.sin(time * 0.6) * 0.05;
+    const dip = Math.max(0, Math.sin(t * 3.2));
+    p.hipsY = G.hipsY - 0.02 * dip * amp + 0.006 * Math.sin(t * 6.4) * amp;
+    p.kneeRX = G.kneeRX + 0.1 * dip * amp; p.kneeLX = G.kneeLX + 0.05 * dip * amp;
+    p.squashY = 1 + 0.010 * Math.sin(t * 1.9) * amp; // chest rise (was missing)
+    p.torRX = G.torRX + 0.014 * Math.sin(t * 1.9 + 0.5) * amp;
+    p.wpnRX = G.wpnRX + Math.sin(t * 1.8) * 0.06 * amp;
+    p.wpnRZ = Math.cos(t * 1.8) * 0.06 * amp;
+    p.headRY = G.headRY + Math.sin(t * 0.6) * 0.05 * amp;
   } else if (id === 'orin') {
-    const b = Math.sin(time * 0.8);
-    p.squashY = 1 + 0.007 * b;
-    p.hipsY = G.hipsY + 0.004 * b;
-    p.headRX = G.headRX + Math.sin(time * 0.5) * 0.03;
-    p.torRY = Math.sin(time * 0.22) * 0.02;
-  } else { // tallow: tricksy bounce, flame sways LATE (solver below)
-    const bn = Math.abs(Math.sin(time * 4.4));
-    p.hipsY = G.hipsY + bn * 0.022;
-    p.squashY = 1 - 0.03 * Math.abs(Math.sin(time * 4.4 + 0.5));
-    p.squashXZ = 1 + 0.015 * Math.abs(Math.sin(time * 4.4 + 0.5));
-    p.hipsRZ = Math.sin(time * 2.2) * 0.05;
-    p.headRZ = Math.sin(time * 2.2 - 0.5) * 0.06;
+    const b = Math.sin(t * 0.8);
+    p.squashY = 1 + 0.009 * b * amp;
+    p.hipsY = G.hipsY + 0.005 * b * amp;
+    p.torRX = G.torRX + 0.012 * Math.sin(t * 0.8 + 0.4) * amp;
+    p.headRX = G.headRX + Math.sin(t * 0.5) * 0.03 * amp;
+    p.torRY = Math.sin(t * 0.22) * 0.02 * amp;
+    p.wpnRZ = Math.sin(t * 0.7 + 0.8) * 0.035 * amp; // staff micro-drift (was missing)
+    p.wpnRX = G.wpnRX + Math.sin(t * 0.55) * 0.025 * amp;
+    p.shRZ = G.shRZ + Math.sin(t * 0.8 + 0.9) * 0.02 * amp;
+  } else { // tallow: tricksy bounce
+    const bn = Math.abs(Math.sin(t * 4.4));
+    p.hipsY = G.hipsY + bn * 0.022 * amp;
+    p.squashY = 1 - 0.03 * Math.abs(Math.sin(t * 4.4 + 0.5)) * amp;
+    p.squashXZ = 1 + 0.015 * Math.abs(Math.sin(t * 4.4 + 0.5)) * amp;
+    p.torRX = G.torRX + 0.012 * Math.sin(t * 2.2 + 0.3) * amp;
+    p.hipsRZ = Math.sin(t * 2.2) * 0.05 * amp;
+    p.headRZ = Math.sin(t * 2.2 - 0.5) * 0.06 * amp;
+    p.wpnRX = G.wpnRX + Math.sin(t * 3.1 + 0.6) * 0.04 * amp; // whip-hand bob (was missing)
+    p.wpnRZ = Math.sin(t * 2.6) * 0.03 * amp;
   }
   return p;
 }
@@ -587,7 +429,7 @@ function sampleDash(G, sf) {
   if (fwd) {
     const c = Math.cos(t * 0.75), s2 = Math.sin(t * 0.75);
     return over(G, {
-      torRX: 0.44, headRX: -0.1, shRX: 0.5, elRX: -0.35, shLX: 0.62, elLX: -0.3, hipsY: G.hipsY - 0.05,
+      torRX: 0.44, headRX: -0.1, shRX: 0.5, elRX: -0.35, shLX: 0.62, elLX: -0.3, hipsY: G.hipsY - 0.03,
       hipRX: -0.85 * s2, hipLX: 0.85 * s2, kneeRX: 0.6 + 0.5 * c, kneeLX: 0.6 - 0.5 * c, footRX: 0.3, footLX: 0.3,
     });
   }
@@ -600,8 +442,8 @@ function sampleDash(G, sf) {
 
 function sampleThrow(G, sf, fx) {
   const t = sf.stateT;
-  const REACH = over(G, { shRX: -1.45, elRX: -0.35, shLX: -1.45, elLX: -0.35, torRX: 0.22, hipsY: G.hipsY - 0.04, hipRX: -0.3, kneeRX: 0.4 });
-  const SLAM = over(G, { shRX: -0.45, elRX: -1.25, shLX: -0.5, elLX: -1.3, torRX: 0.52, headRX: 0.15, hipsY: G.hipsY - 0.10, hipRX: -0.5, kneeRX: 0.6 });
+  const REACH = over(G, { shRX: -1.45, elRX: -0.35, shLX: -1.45, elLX: -0.35, torRX: 0.22, hipsY: G.hipsY - 0.02, hipRX: -0.3, kneeRX: 0.4 });
+  const SLAM = over(G, { shRX: -0.45, elRX: -1.25, shLX: -0.5, elLX: -1.3, torRX: 0.52, headRX: 0.15, hipsY: G.hipsY - 0.04, hipRX: -0.5, kneeRX: 0.6 });
   if (t < 5) return mixPose(G, REACH, easeOutCubic(t / 5));
   if (fx.throwWhiff) return mixPose(REACH, G, easeInOut(clamp01((t - 5) / 20)));
   if (t < 15) return t < 8 ? mixPose(REACH, SLAM, easeOutCubic((t - 5) / 3)) : SLAM;
@@ -610,13 +452,38 @@ function sampleThrow(G, sf, fx) {
 
 const RECOIL = { torRX: -0.40, headRX: -0.45, headRZ: 0.12, shRX: -1.1, shRZ: -0.75, elRX: -0.6, shLX: -1.0, shLZ: 0.75, elLX: -0.6, hipsY: -0.04, hipRX: 0.18, kneeRX: 0.38, hipLX: -0.12, kneeLX: 0.3 };
 const FOLD = { torRX: 0.58, headRX: 0.42, hipsY: -0.20, shRX: -0.7, elRX: -1.3, shLX: -0.7, elLX: -1.3, kneeRX: 0.7, kneeLX: 0.7, hipRX: -0.4, hipLX: -0.3 };
+// Mid-band fold: shallower than the crouch fold — the torso crumples
+// around the hit without the full stance collapse.
+const FOLD_MID = { torRX: 0.42, headRX: 0.30, hipsY: -0.05, shRX: -0.85, elRX: -1.15, shLX: -0.85, elLX: -1.15, kneeRX: 0.5, kneeLX: 0.45, hipRX: -0.3, hipLX: -0.22 };
+// Low band: the knees buckle and the stance stumbles — weight drops
+// through the legs, arms fall, head tips forward over the hit. (Hips
+// raised from the first draft by the pose sweep: the buckle reads in
+// the knees, the feet stay on the floor.)
+const BUCKLE = { hipsY: -0.09, kneeRX: 0.85, kneeLX: 0.75, hipRX: -0.45, hipLX: -0.35, torRX: 0.22, headRX: 0.18, shRX: -0.55, elRX: -1.0, shLX: -0.55, elLX: -1.0, footRX: 0.3, footLX: 0.3 };
+const LEG_KEYS = ['hipsY', 'hipRX', 'hipRZ', 'kneeRX', 'footRX', 'hipLX', 'hipLZ', 'kneeLX', 'footLX'];
+// Hit reactions by CONTACT HEIGHT BAND (collision-feel pass): the render
+// layer measures where the clamped strike actually touched (fx.hitBand)
+// and the flinch answers in that band — head/shoulders snap on high hits,
+// the torso folds on mid hits, the knees buckle on low hits. Move class
+// scales the answer: a light produces a LOCAL flinch (legs stay planted,
+// upper body only, reduced weight); heavy/special/super take the whole
+// body. fx.fold (the defender was crouching) keeps the deep fold.
 function sampleHitstun(G, sf, fx) {
   const stun = sf.stunLeft || 12;
   const amp = fx.recoilAmp ?? Math.min(1.15, 0.45 + stun / 30);
   const t = sf.stateT;
   const env = t < 2 ? (t + 1) / 2 : Math.max(0.22 * (1 - t / Math.max(1, stun)), Math.pow(0.86, t - 1));
   const w = clamp01(env * amp);
-  let p = mixPose(G, over(G, fx.fold ? FOLD : RECOIL), w);
+  const band = fx.hitBand || 'mid';
+  const pose = fx.fold ? FOLD : band === 'high' ? RECOIL : band === 'low' ? BUCKLE : FOLD_MID;
+  let p = mixPose(G, over(G, pose), w);
+  if (fx.hitKind === 'light') {
+    // Local flinch only: restore the legs/hips toward the band pose at
+    // reduced weight so the stance does not travel for a tap.
+    const local = mixPose(G, over(G, pose), w * 0.55);
+    for (const k of LEG_KEYS) p[k] = local[k];
+    p.torRX = G.torRX + (p.torRX - G.torRX) * 0.8;
+  }
   p.headRZ = (p.headRZ || 0) + Math.sin(t * 1.1) * 0.07 * w;
   p.hipsRZ = (p.hipsRZ || 0) + Math.sin(t * 0.9) * 0.05 * w;
   if (sf.y > 0) p = mixPose(p, over(G, SPRAWL), 0.45 * w); // airborne flail
@@ -629,23 +496,36 @@ function sampleBlockstun(G, sf) {
   return over(G, {
     torRX: G.torRX - 0.13 * env, headRX: G.headRX - 0.08 * env, hipsY: G.hipsY - 0.02 * env,
     shRX: -1.5, shRZ: -0.7, elRX: -1.9, shLX: -1.5, shLZ: 0.7, elLX: -1.9,
+    wpnRX: G.wpnRX - 0.5, // the weapon arm angles across the guard — the
+    // guard, not the body, is what a blocked strike lands on.
   });
 }
 
 const EMPTY_FX = {};
-const GLOW_BASE = { brasa: 2.2, vesk: 1.8, orin: 1.6, tallow: 2.0 };
 
 // ---- Pose: sim state -> joint angles. fx carries render-side reaction data. ----
+// v4: `id` for every table is the DISCIPLINE (the sim's fighter id); the
+// model under it is whichever duelist the roster assigned to the slot.
+// Pose categories for the transition system: strike entries (attacks,
+// throws) and reactions (hitstun/blockstun) and the KO sprawl SNAP — the
+// hard-cut grammar is theirs. Everything else cross-fades.
+function poseCat(sf) {
+  if (sf.state === 'attack' || sf.state === 'throw') return 'strike';
+  if (sf.state === 'hitstun' || sf.state === 'blockstun') return 'react';
+  if (sf.state === 'ko') return 'ko';
+  return 'base';
+}
+
 export function applyPose(f, sf, move, time, fx = EMPTY_FX) {
   const j = f.joints;
-  const id = f.def.id;
+  const id = f.def.discipline;
   const s = f.def.height;
   const G = GUARDS[id];
+  const idleV = IDLE_PARAMS[f.def.id];
   let pose;
-  let shardMode = 'orbit';
-  if (sf.state === 'idle') pose = sampleIdle(id, G, time);
+  if (sf.state === 'idle') pose = sampleIdle(id, G, time, idleV);
   else if (sf.state === 'walk') pose = sampleWalk(id, G, sf, fx);
-  else if (sf.state === 'crouch') pose = over(sampleIdle(id, G, time), { hipsY: -0.24, torRX: 0.30, hipRX: -0.95, kneeRX: 1.15, hipLX: -0.85, kneeLX: 1.1, headRX: 0.12 });
+  else if (sf.state === 'crouch') pose = over(sampleIdle(id, G, time, idleV), { hipsY: -0.20, torRX: 0.30, hipRX: -0.95, kneeRX: 1.15, hipLX: -0.85, kneeLX: 1.1, headRX: 0.12 });
   else if (sf.state === 'jump') pose = (sf.moveKey && move) ? sampleAttack(id, sf.moveKey, move, sf.moveFrame, G) : sampleJump(G, sf);
   else if (sf.state === 'dash') pose = sampleDash(G, sf);
   else if (sf.state === 'attack' && move) pose = sampleAttack(id, sf.moveKey, move, sf.moveFrame, G);
@@ -654,18 +534,52 @@ export function applyPose(f, sf, move, time, fx = EMPTY_FX) {
   else if (sf.state === 'blockstun') pose = sampleBlockstun(G, sf);
   else if (sf.state === 'ko') pose = over(G, SPRAWL);
   else if (sf.state === 'win') {
-    pose = over(G, { shRX: -2.85, elRX: -0.15, torRX: -0.08, headRX: -0.08, hipsY: G.hipsY + Math.abs(Math.sin(time * 3.2)) * 0.045 });
-  } else pose = sampleIdle(id, G, time);
+    pose = over(G, { shRX: -2.85, elRX: -0.15, torRX: -0.08, headRX: -0.08, hipsY: G.hipsY + 0.04 + Math.abs(Math.sin(time * 3.2)) * 0.045 });
+  } else pose = sampleIdle(id, G, time, idleV);
 
-  // Guard overlay: forearms crossed in front (BRASA blocks with the maul haft).
+  // Travel strikes (Barge of Coals, Lunge Filament, THOUSAND CUTS) move
+  // the root during their active frames; the strike key's planted legs
+  // would skate across the floor. Stride the legs with the dash cycle
+  // under the striking torso so the feet track the ground travel.
+  if (move && (move.travel || move.dashThrough) && sf.moveFrame >= move.s && sf.moveFrame < move.s + move.a) {
+    const ph = sf.moveFrame * 0.75, sn = Math.sin(ph), cs = Math.cos(ph);
+    const stride = { hipRX: -0.8 * sn, hipLX: 0.8 * sn, kneeRX: 0.6 + 0.5 * cs, kneeLX: 0.6 - 0.5 * cs, footRX: 0.3, footLX: 0.3 };
+    for (const k of Object.keys(stride)) pose[k] = pose[k] + (stride[k] - pose[k]) * 0.55;
+    pose.hipsY = Math.min(pose.hipsY, G.hipsY - 0.04);
+  }
+
+  // Guard overlay: forearms crossed in front (BRASA blocks with the weapon haft).
   if (sf.guarding && (sf.state === 'idle' || sf.state === 'walk' || sf.state === 'crouch')) {
     if (id === 'brasa') { pose.shRX = -1.15; pose.elRX = -0.5; pose.wpnRX = -0.85; pose.shLX = -1.3; pose.elLX = -1.7; }
     else { pose.shRX = -1.5; pose.shRZ = -0.7; pose.elRX = -1.9; pose.shLX = -1.5; pose.shLZ = 0.7; pose.elLX = -1.9; }
   }
   // Landing absorb (render fx): a quick crouch that springs back.
-  if (fx.landT !== undefined && fx.landT >= 0 && fx.landT < 0.12 && sf.y === 0) {
-    const w = 1 - fx.landT / 0.12;
-    pose.hipsY -= 0.07 * w; pose.kneeRX += 0.3 * w; pose.kneeLX += 0.3 * w; pose.torRX += 0.12 * w;
+  // v3 (merged in v5): deeper and slightly longer, with real volume squash —
+  // the landing compression is one of the small reads that sell weight.
+  if (fx.landT !== undefined && fx.landT >= 0 && fx.landT < 0.16 && sf.y === 0) {
+    const w = 1 - fx.landT / 0.16;
+    pose.hipsY -= 0.09 * w; pose.kneeRX += 0.34 * w; pose.kneeLX += 0.34 * w; pose.torRX += 0.12 * w;
+    pose.squashY *= 1 - 0.05 * w; pose.squashXZ *= 1 + 0.025 * w;
+  }
+  // v3 anticipation squash (merged in v5): during a heavy/special/super
+  // startup the body COMPRESSES as it coils (volume, not just joint angles)
+  // and releases into the strike. Sin envelope over the startup, peak
+  // mid-windup, back to exactly 1 at the strike frame where the pop below
+  // takes over. Strike keys still snap — this only shapes the windup.
+  if (sf.state === 'attack' && move && sf.moveFrame < move.s && move.s > 0) {
+    const depth = move.kind === 'super' ? 0.08 : move.kind === 'heavy' ? 0.055 : move.kind === 'special' ? 0.045 : 0;
+    if (depth > 0) {
+      const wind = Math.sin(Math.PI * (sf.moveFrame / move.s));
+      pose.squashY *= 1 - depth * wind;
+      pose.squashXZ *= 1 + depth * 0.55 * wind;
+      pose.hipsY -= 0.02 * wind;
+    }
+  }
+  // v3 knockdown impact squash (merged in v5): the first instants of a
+  // launcher knockdown read as the body SLAMMING — a brief flatten before
+  // the get-up overlay.
+  if (fx.downT !== undefined && fx.downT >= 0 && fx.downT < 0.1 && sf.y === 0) {
+    pose.squashY *= 0.95; pose.squashXZ *= 1.03;
   }
   // Get-up overlay (render fx, after a launcher knockdown): sprawl -> push-up -> stance.
   if (fx.getup !== undefined && fx.getup >= 0 && fx.getup < 1) {
@@ -674,8 +588,40 @@ export function applyPose(f, sf, move, time, fx = EMPTY_FX) {
     else if (gp < 0.8) pose = mixPose(pose, over(G, PUSHUP), 0.8 * Math.sin(Math.PI * (gp - 0.35) / 0.45 * 0.5 + 0.2));
   }
 
-  // ---- Write joints ----
-  j.hips.position.y = 0.98 * s + pose.hipsY;
+  // ---- Transition cross-fades + recovery settle (fluidity pass) ----
+  // Strike / reaction / KO entries snap (the hard-cut grammar is theirs).
+  // Entering a base state blends from the last written pose: 3 frames
+  // easeInOut for locomotion changes (idle<->walk<->crouch<->dash,
+  // landing), 5–6 frames with an overshoot settle when leaving a strike
+  // or a reaction, so recoveries follow through instead of stopping dead.
+  // SEAM for the parallel landing-squash work: squash composes on top of
+  // this blend via the landT overlay above; no squash is added here.
+  {
+    const cat = poseCat(sf);
+    let blend = f._blend || null;
+    if (cat !== 'base') blend = null;
+    else if (f._lastPose && f._lastState !== undefined && f._lastState !== sf.state) {
+      const fromStrike = f._lastCat === 'strike';
+      const fromReact = f._lastCat === 'react';
+      blend = { from: f._lastPose, t: 0, dur: fromStrike ? 6 : fromReact ? 5 : 3, settle: fromStrike || fromReact };
+    }
+    if (blend) {
+      blend.t += 1;
+      const k = Math.min(1, blend.t / blend.dur);
+      pose = mixPose(blend.from, pose, blend.settle ? easeOutBack(k) : easeInOut(k));
+      if (k >= 1) blend = null;
+    }
+    f._blend = blend; f._lastCat = cat; f._lastState = sf.state;
+  }
+  // Body-bump overlay (collision pass): a brief lean-back when the two
+  // bodies meet at speed; render.js drives fx.bumpT.
+  if (fx.bumpT !== undefined && fx.bumpT >= 0 && fx.bumpT < 0.12) {
+    const w = Math.sin((fx.bumpT / 0.12) * Math.PI);
+    pose.torRX -= 0.07 * w; pose.headRX -= 0.05 * w; pose.hipsY -= 0.02 * w;
+  }
+
+  // ---- Write joints (gallery rig: chest plays the torso role) ----
+  j.hips.position.y = f.hipsBaseY + pose.hipsY + (f.soleLift || 0);
   j.hips.rotation.set(pose.hipsRX, 0, pose.hipsRZ);
   j.torso.rotation.set(pose.torRX, pose.torRY, pose.torRZ);
   j.torso.scale.set(pose.squashXZ, pose.squashY, pose.squashXZ);
@@ -691,87 +637,43 @@ export function applyPose(f, sf, move, time, fx = EMPTY_FX) {
   j.kneeL.rotation.set(pose.kneeLX, 0, 0);
   j.footL.rotation.set(pose.footLX, 0, 0);
   j.weapon.rotation.set(pose.wpnRX, 0, pose.wpnRZ);
-  // 1-frame weapon stretch/smear on the strike frame (KOF rule 2) + squash pop.
+  // 1-frame weapon stretch/smear on the strike frame (KOF rule 2) + squash
+  // pop — scaled around the duelist's alignment scale, never replacing it.
+  // v3 grading (merged in v5): lights get a subtle weapon-only smear (1.15,
+  // no torso pop), heavies/specials keep 1.3 + pop, supers stretch furthest
+  // (1.38) with the stronger torso pop.
   const mf = sf.moveFrame;
-  if (sf.state === 'attack' && move && mf === move.s && move.kind !== 'light') {
-    j.weapon.scale.set(1, 1.3, 1);
-    j.torso.scale.set(pose.squashXZ * 1.05, pose.squashY * 0.94, pose.squashXZ * 1.05);
-  } else {
-    j.weapon.scale.set(1, 1, 1);
-  }
-
-  // ---- Secondary motion ----
-  // ORIN shards: orbit / dart / cage by move phase.
-  if (j.shards) {
-    if (sf.state === 'attack' && move) {
-      if (sf.moveKey === 'super') shardMode = 'cage';
-      else if (sf.moveKey === 'special') shardMode = 'bolt';
-      else if (sf.moveKey === 'heavy') shardMode = 'twin';
-      else shardMode = 'strike1';
-      const inActive = mf >= move.s && mf < move.s + Math.max(move.a, 1);
-      if (!inActive && sf.moveKey !== 'super') shardMode = 'orbit';
-      if (sf.moveKey === 'super' && mf >= move.s + move.a) shardMode = 'orbit';
+  if (sf.state === 'attack' && move && mf === move.s) {
+    const stretch = move.kind === 'super' ? 1.38 : move.kind === 'light' ? 1.15 : 1.3;
+    j.weapon.scale.set(f.wpnScale, f.wpnScale * stretch, f.wpnScale);
+    if (move.kind !== 'light') {
+      const px2 = move.kind === 'super' ? 1.07 : 1.05;
+      const py2 = move.kind === 'super' ? 0.92 : 0.94;
+      j.torso.scale.set(pose.squashXZ * px2, pose.squashY * py2, pose.squashXZ * px2);
     }
-    const speed = shardMode === 'cage' ? 3.4 : shardMode === 'bolt' ? 2.6 : 1.3;
-    const radius = shardMode === 'cage' ? 0.52 : 0.26;
-    j.shards.forEach((sh, i) => {
-      const a = time * speed + (i * Math.PI * 2) / 3;
-      let tx = Math.cos(a) * radius, ty = 0.3 + Math.sin(time * 2 + i) * 0.05, tz = Math.sin(a) * radius;
-      if (shardMode === 'strike1' && i === 0) { tx = 0; ty = 0.1; tz = 0.62; }
-      if (shardMode === 'twin' && i < 2) { tx = i === 0 ? 0.19 : -0.19; ty = 0.1; tz = 0.58; }
-      sh.position.x += (tx - sh.position.x) * 0.5;
-      sh.position.y += (ty - sh.position.y) * 0.5;
-      sh.position.z += (tz - sh.position.z) * 0.5;
-      // Elongated kite profile (v2 fix: unscaled octahedra read as square
-      // tiles from the front); fixed tilt, spin on Y only.
-      const sc = shardMode === 'cage' ? 1.15 : (shardMode === 'bolt' && i === 2 ? 1.25 : 1);
-      sh.scale.set(0.85 * sc, 1.35 * sc, 0.85 * sc);
-      sh.rotation.y = time * 2 + i;
-      sh.rotation.x = 0.35;
-    });
-    // Weapon tip tracks the striking shard for trails.
-    if (shardMode === 'strike1' || shardMode === 'twin') j.weaponTip.position.copy(j.shards[0].position);
-    else if (shardMode === 'cage') j.weaponTip.position.set(0, 0.3, 0.4);
-    else j.weaponTip.position.set(0, 0.3, 0);
+  } else {
+    j.weapon.scale.setScalar(f.wpnScale);
   }
-  // VESK sash: chained lag wave.
-  if (j.sashSegs) {
-    const swing = sf.state === 'walk' ? Math.sin(sf.stateT * WALK_RATE.vesk) * 0.15 : 0;
-    const flare = (sf.state === 'attack' && move && mf >= move.s) ? 0.3 : 0;
-    j.sashSegs.forEach((seg, i) => {
-      seg.rotation.x = 0.35 + Math.sin(time * 2.1 - i * 0.8) * 0.13 + swing * (i + 1) * 0.4 + flare * (i + 1) * 0.3;
-      seg.rotation.z = Math.sin(time * 1.7 - i * 0.9) * 0.06;
-    });
+  // Floor clamp (clipping pass, steering #2 item 5): with the joints
+  // written, measure the true lowest sole point; if a grounded pose
+  // pitches a foot through the floor plane, lift the hips by exactly
+  // the sink — feet stay planted, never below. Exempt: airborne, the
+  // KO sprawl, the landing-absorb window and the get-up (the parallel
+  // landing-squash seam owns those), and the thrown arc.
+  if (sf.y === 0 && sf.state !== 'ko' && !(fx.landT >= 0 && fx.landT < 0.16) && !(fx.getup >= 0 && fx.getup < 1) && !(fx.thrownT >= 0)) {
+    // Fresh ancestor matrices first: the joints were written this call,
+    // so the cached matrixWorld chain still holds last frame's pose.
+    j.footR.updateWorldMatrix(true, false);
+    j.footL.updateWorldMatrix(true, false);
+    const bR = new THREE.Box3().setFromObject(j.footR);
+    const bL = new THREE.Box3().setFromObject(j.footL);
+    const sink = Math.min(bR.min.y, bL.min.y);
+    if (sink < 0) j.hips.position.y += Math.min(0.24, -sink);
   }
-  // TALLOW whip: coil <-> extension with a travelling lag wave.
-  if (j.whipSegs) {
-    let ext = 0.15;
-    if (sf.state === 'attack' && move) {
-      if (mf < move.s) ext = 0.3;
-      else if (mf < move.s + Math.max(move.a, 1)) ext = 1;
-      else ext = Math.max(0.2, 0.85 - (mf - move.s - move.a) * 0.04);
-    } else if (sf.state === 'dash') ext = 0.45;
-    else if (sf.state === 'hitstun' || sf.state === 'ko') ext = 0.05;
-    j.whipSegs.forEach((seg, i) => {
-      const coilX = 0.62 - i * 0.05;
-      const extX = 0.06;
-      let rx = coilX + (extX - coilX) * ext;
-      rx += Math.sin(time * 3 - i * 0.8) * 0.05 * (1 - ext * 0.5);
-      if (ext > 0.9 && move) rx += Math.sin((mf - move.s) * 0.9 - i * 0.8) * 0.16; // crack wave
-      seg.rotation.x = rx;
-      seg.rotation.z = Math.sin(time * 2.4 - i * 0.75) * 0.05;
-    });
-  }
-  // TALLOW hat flame: sway arrives LATE (follow-through), plus flicker.
-  if (j.flame) {
-    j.flame.rotation.z = Math.sin(time * 4.4 - 0.9) * 0.22 + Math.sin(time * 11.7) * 0.05;
-    j.flame.rotation.x = sf.state === 'dash' ? -0.25 : Math.sin(time * 3.1 - 0.7) * 0.08;
-    const fl = 1 + Math.sin(time * 13.3) * 0.1 + Math.sin(time * 7.1) * 0.06;
-    j.flame.scale.set(1, fl, 1);
-  }
+  f._lastPose = pose; // the transition system blends from what was shown
 
   // ---- Weapon light / glow ----
-  // Per-fighter cap: ORIN's pale robe blows to white at full super light.
+  // Per-discipline cap: pale duelists blow to white at full super light.
   const LIGHT_CAP = { brasa: 6, vesk: 5, orin: 3.6, tallow: 5 }[id] || 5;
   let intensity = 2.5;
   let glowMul = 1;
@@ -783,9 +685,9 @@ export function applyPose(f, sf, move, time, fx = EMPTY_FX) {
     intensity = 2.5 + 1.5 * (mf / Math.max(1, move.s));
   }
   j.light.intensity = intensity;
-  if (j.weaponGlow) j.weaponGlow.emissiveIntensity = GLOW_BASE[id] * glowMul;
+  if (j.weaponGlow) j.weaponGlow.emissiveIntensity = f.glowBase * glowMul;
 
-  // ---- Contact shadow blob (kept from v1, incl. the KO flat-blob fix) ----
+  // ---- Contact shadow blob (incl. the KO flat-blob fix) ----
   if (sf.state === 'ko') {
     const g = f.group;
     g.updateWorldMatrix(true, false);

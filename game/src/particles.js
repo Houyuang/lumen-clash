@@ -50,6 +50,22 @@ export class ParticleSystem {
       scene.add(ring);
       this.rings.push({ mesh: ring, life: 0, maxLife: 0.18, color: new THREE.Color(0xffffff) });
     }
+    // v3 (merged in v5): flat ground rings — shockwaves that travel ON the
+    // floor plane (KO body contact, launcher landings, Kiln Maul's
+    // groundCrack). The billboard rings above can't express a floor impact;
+    // these can.
+    this.flatRings = [];
+    for (let i = 0; i < 6; i++) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.44, 0.5, 40),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }),
+      );
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.03;
+      ring.visible = false;
+      scene.add(ring);
+      this.flatRings.push({ mesh: ring, life: 0, maxLife: 0.3, maxR: 1.6 });
+    }
     // Weapon arc ribbon (V1): a flat arc sector that flashes during active frames.
     const arcGeo = new THREE.RingGeometry(0.42, 0.55, 24, 1, 0, Math.PI * 0.7); // thin slash band, not a solid fan
     this.arcMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false });
@@ -80,16 +96,36 @@ export class ParticleSystem {
   }
 
   // V2 hit spark burst: white -> attacker colour -> transparent, size shrinks.
-  burst(x, y, z, colorHex, count, power = 1) {
+  // v3 (merged in v5): directional debris. With dirX set, ~70% of the burst
+  // is thrown in a cone along the hit direction (away from the attacker) so
+  // the impact READS its direction; ~30% of the particles are CHUNKS —
+  // bigger, darker, gravity-dragged debris that arcs and falls instead of
+  // sparkling out.
+  burst(x, y, z, colorHex, count, power = 1, dirX = 0) {
     const c = new THREE.Color(colorHex);
     for (let i = 0; i < count; i++) {
-      const a = this.rand() * Math.PI * 2;
-      const sp = (2 + this.rand() * 5) * power;
-      const white = this.rand() < 0.35;
+      const chunk = this.rand() < 0.3;
+      let vx, vy;
+      if (dirX !== 0 && this.rand() < 0.72) {
+        // Cone around the hit direction (mostly horizontal, slight up-fan).
+        const a = (this.rand() - 0.5) * 1.15; // ±33°
+        const sp = (2.5 + this.rand() * 5.5) * power * (chunk ? 0.55 : 1);
+        vx = dirX * Math.cos(a) * sp;
+        vy = Math.sin(a) * sp + 1.2;
+      } else {
+        const a = this.rand() * Math.PI * 2;
+        const sp = (2 + this.rand() * 5) * power * (chunk ? 0.5 : 1);
+        vx = Math.cos(a) * sp;
+        vy = Math.sin(a) * sp + 1.5;
+      }
+      const white = !chunk && this.rand() < 0.35;
+      const shade = chunk ? 0.5 : 1;
       this.spawn({
-        x, y, z, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp + 1.5, vz: (this.rand() - 0.5) * 2,
-        life: 0.3 + this.rand() * 0.35, size0: 0.16 + this.rand() * 0.1, size1: 0.01,
-        r: white ? 1 : c.r, g: white ? 1 : c.g, b: white ? 1 : c.b, drag: 3, grav: -4,
+        x, y, z, vx, vy, vz: (this.rand() - 0.5) * 2,
+        life: (0.3 + this.rand() * 0.35) * (chunk ? 1.5 : 1),
+        size0: (0.16 + this.rand() * 0.1) * (chunk ? 1.9 : 1), size1: 0.01,
+        r: white ? 1 : c.r * shade, g: white ? 1 : c.g * shade, b: white ? 1 : c.b * shade,
+        drag: chunk ? 1.2 : 3, grav: chunk ? -10 : -4,
       });
     }
   }
@@ -107,11 +143,23 @@ export class ParticleSystem {
     }
   }
 
-  ring(x, y, z, colorHex, maxR = 1.4) {
+  ring(x, y, z, colorHex, maxR = 1.4, life = 0.18) {
     const r = this.rings.find((r) => r.life <= 0) || this.rings[0];
     r.mesh.position.set(x, y, z);
     r.mesh.material.color.set(colorHex);
+    r.maxLife = life;
     r.life = r.maxLife; r.maxR = maxR;
+    r.mesh.visible = true;
+  }
+
+  // v3 (merged in v5): floor-plane shockwave (see constructor). maxR in
+  // world units.
+  flatRing(x, z, colorHex, maxR = 1.6, life = 0.3) {
+    const r = this.flatRings.find((r) => r.life <= 0) || this.flatRings[0];
+    r.mesh.position.set(x, 0.03, z);
+    r.mesh.material.color.set(colorHex);
+    r.maxR = maxR; r.maxLife = life;
+    r.life = r.maxLife;
     r.mesh.visible = true;
   }
 
@@ -160,6 +208,16 @@ export class ParticleSystem {
         r.mesh.scale.setScalar(s);
         r.mesh.material.opacity = (1 - t) * 0.8;
         r.mesh.lookAt(r.mesh.position.x, r.mesh.position.y, 5);
+      } else r.mesh.visible = false;
+    }
+    for (const r of this.flatRings) {
+      if (r.life > 0) {
+        r.life -= dt;
+        const t = 1 - Math.max(0, r.life) / r.maxLife;
+        const s = 0.25 + t * r.maxR;
+        r.mesh.scale.set(s, s, 1); // ring lies flat (rotated -90° about X)
+        r.mesh.material.opacity = (1 - t) * 0.55;
+        if (r.life <= 0) r.mesh.visible = false;
       } else r.mesh.visible = false;
     }
     for (const g of this.ghosts) {
@@ -315,12 +373,13 @@ export class StarFlashes {
     this.rand = Math.random;
   }
 
-  spawn(x, y, z, colorHex, scale = 1) {
+  spawn(x, y, z, colorHex, scale = 1, life = 0.11) {
     const s = this.pool[this.cursor];
     this.cursor = (this.cursor + 1) % this.pool.length;
     s.mesh.position.set(x, y, z);
     s.mesh.material.color.set(colorHex);
     s.mesh.rotation.z = this.rand() * Math.PI;
+    s.maxLife = life;
     s.life = s.maxLife;
     s.scale0 = scale;
     s.spin = (this.rand() - 0.5) * 6;
